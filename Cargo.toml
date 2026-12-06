@@ -1,0 +1,19 @@
+[package]
+name = "zk-terminal"
+version = "0.1.0"
+edition = "2021"
+description = "Orquestador multi-agente en terminal (TUI IDE ligero estilo Vim)"
+license = "MIT"
+
+[dependencies]
+# Interfaz de terminal y manejo de eventos
+ratatui = "0.29"
+crossterm = "0.28"
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+unicode-width = "0.2"
+portable-pty = "0.9.0"
+vt100 = "0.15"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+libc = "0.2"
+
