@@ -6,6 +6,9 @@
 //! - **sessions**: pestañas de agentes y terminales abiertas.
 //! - **snapshots**: texto de la pantalla + historial de cada sesión (para restaurarla).
 //! - **inputs**: lo que escribiste (comandos y prompts a los agentes), para consultar/buscar.
+//! - **composers**: el texto que estás escribiendo y todavía no enviaste.
+//! - **chats / messages**: la conversación de cada agente (lo que escribiste y lo que respondió).
+//! - **kb_files / kb_chunks**: índice vectorial del proyecto (mapa para los agentes).
 //!
 //! Todas las escrituras van a un hilo propio que agrupa mensajes en transacciones:
 //! la interfaz nunca espera al disco. Las lecturas (solo al arrancar) usan conexiones
@@ -52,6 +55,29 @@ pub fn data_dir() -> PathBuf {
     home.join(".local/share/zk-terminal")
 }
 
+/// Preferencias globales (todas las carpetas): `clave=valor` por línea.
+pub fn pref(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(data_dir().join("prefs")).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(str::to_owned))
+}
+
+pub fn set_pref(key: &str, value: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let path = data_dir().join("prefs");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = old
+        .lines()
+        .filter(|l| !l.starts_with(&format!("{key}=")))
+        .map(str::to_owned)
+        .collect();
+    lines.push(format!("{key}={value}"));
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(path, lines.join("\n") + "\n");
+}
+
 pub fn default_db_path() -> PathBuf {
     data_dir().join("zk.db")
 }
@@ -89,7 +115,36 @@ enum Msg {
     Snapshot(i64, String),
     Draft(String, String),
     DraftDelete(String),
+    Composer(i64, String),
+    ChatUpsert {
+        id: i64,
+        agent: String,
+        title: String,
+        session: Option<String>,
+        draft: String,
+    },
+    ChatMessage { id: i64, role: String, body: String },
+    ChatMessageReplace { id: i64, role: String, old: String, new: String },
+    ChatDraft { id: i64, text: String },
+    ChatClose(i64),
     Flush(Sender<()>),
+}
+
+/// Conversación de un agente, con sus mensajes en orden.
+#[derive(Debug, Clone)]
+pub struct StoredChat {
+    pub id: i64,
+    pub agent: String,
+    pub title: String,
+    pub cli_session: Option<String>,
+    pub draft: String,
+    pub messages: Vec<StoredMsg>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredMsg {
+    pub role: String,
+    pub body: String,
 }
 
 /// Asa clonable hacia la base de datos (envía mensajes al hilo escritor).
@@ -98,6 +153,16 @@ pub struct Store {
     tx: Sender<Msg>,
     ws: i64,
     db: PathBuf,
+}
+
+impl Store {
+    pub(crate) fn db_path(&self) -> &Path {
+        &self.db
+    }
+
+    pub(crate) fn ws(&self) -> i64 {
+        self.ws
+    }
 }
 
 const SCHEMA: &str = "
@@ -142,9 +207,48 @@ CREATE TABLE IF NOT EXISTS drafts(
     updated INTEGER NOT NULL,
     PRIMARY KEY(ws, path)
 );
+CREATE TABLE IF NOT EXISTS composers(
+    session INTEGER PRIMARY KEY,
+    text TEXT NOT NULL,
+    updated INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kb_files(
+    ws INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    mtime INTEGER NOT NULL,
+    PRIMARY KEY(ws, path)
+);
+CREATE TABLE IF NOT EXISTS kb_chunks(
+    id INTEGER PRIMARY KEY,
+    ws INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    vec BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS kb_chunks_ws ON kb_chunks(ws, path);
+CREATE TABLE IF NOT EXISTS chats(
+    id INTEGER PRIMARY KEY,
+    ws INTEGER NOT NULL,
+    agent TEXT NOT NULL,
+    title TEXT NOT NULL,
+    cli_session TEXT,
+    draft TEXT NOT NULL DEFAULT '',
+    updated INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chats_ws ON chats(ws, updated);
+CREATE TABLE IF NOT EXISTS messages(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    body TEXT NOT NULL,
+    ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat, id);
 ";
 
-fn configure(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn configure(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
     // journal_mode devuelve una fila, por eso query_row.
     conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
@@ -243,6 +347,48 @@ impl Store {
         let _ = self.tx.send(Msg::DraftDelete(path.into()));
     }
 
+    /// Texto escrito en un chat y todavía no enviado. Cadena vacía lo borra.
+    pub fn composer(&self, session: i64, text: &str) {
+        let _ = self.tx.send(Msg::Composer(session, text.into()));
+    }
+
+    pub fn upsert_chat(&self, id: i64, agent: &str, title: &str, session: Option<&str>, draft: &str) {
+        let _ = self.tx.send(Msg::ChatUpsert {
+            id,
+            agent: agent.into(),
+            title: title.into(),
+            session: session.map(str::to_string),
+            draft: draft.into(),
+        });
+    }
+
+    pub fn chat_message(&self, id: i64, role: &str, body: &str) {
+        let _ = self.tx.send(Msg::ChatMessage {
+            id,
+            role: role.into(),
+            body: body.into(),
+        });
+    }
+
+    /// Reemplaza el cuerpo de un mensaje ya guardado (p. ej. el resumen de cambios
+    /// cuando se acepta o rechaza un archivo).
+    pub fn chat_message_replace(&self, id: i64, role: &str, old: &str, new: &str) {
+        let _ = self.tx.send(Msg::ChatMessageReplace {
+            id,
+            role: role.into(),
+            old: old.into(),
+            new: new.into(),
+        });
+    }
+
+    pub fn chat_draft(&self, id: i64, text: &str) {
+        let _ = self.tx.send(Msg::ChatDraft { id, text: text.into() });
+    }
+
+    pub fn chat_close(&self, id: i64) {
+        let _ = self.tx.send(Msg::ChatClose(id));
+    }
+
     /// Espera (máx. 3 s) a que todo lo enviado hasta ahora esté confirmado en disco.
     pub fn flush(&self) {
         let (ack_tx, ack_rx) = mpsc::channel();
@@ -281,6 +427,20 @@ impl Store {
         .flatten()
     }
 
+    /// Lo que había escrito en el chat `session` y no llegó a enviar.
+    pub fn load_composer(&self, session: i64) -> Option<String> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT text FROM composers WHERE session = ?1",
+                params![session],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        })
+        .flatten()
+        .filter(|t| !t.is_empty())
+    }
+
     /// Sesiones que quedaron abiertas (cerradas = NULL), con su última pantalla.
     pub fn load_sessions(&self) -> Vec<StoredSession> {
         self.read(|c| {
@@ -304,6 +464,43 @@ impl Store {
         })
         .unwrap_or_default()
     }
+
+    /// Chats del proyecto, con el texto de cada turno.
+    pub fn load_chats(&self) -> Vec<StoredChat> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT id, agent, title, cli_session, draft FROM chats
+                 WHERE ws = ?1 ORDER BY updated, id",
+            )?;
+            let headers: Vec<(i64, String, String, Option<String>, String)> = st
+                .query_map(params![self.ws], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(st);
+            let mut chats = Vec::new();
+            for (id, agent, title, cli_session, draft) in headers {
+                let mut ms = c.prepare(
+                    "SELECT role, body FROM messages WHERE chat = ?1 ORDER BY id",
+                )?;
+                let messages = ms
+                    .query_map(params![id], |r| {
+                        Ok(StoredMsg { role: r.get(0)?, body: r.get(1)? })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                chats.push(StoredChat {
+                    id,
+                    agent,
+                    title,
+                    cli_session,
+                    draft,
+                    messages,
+                });
+            }
+            Ok(chats)
+        })
+        .unwrap_or_default()
+    }
 }
 
 fn prune(conn: &Connection) {
@@ -311,7 +508,8 @@ fn prune(conn: &Connection) {
     let _ = conn.execute_batch(&format!(
         "DELETE FROM snapshots WHERE session IN (SELECT id FROM sessions WHERE closed IS NOT NULL AND closed < {cutoff});
          DELETE FROM inputs    WHERE session IN (SELECT id FROM sessions WHERE closed IS NOT NULL AND closed < {cutoff});
-         DELETE FROM sessions  WHERE closed IS NOT NULL AND closed < {cutoff};"
+         DELETE FROM sessions  WHERE closed IS NOT NULL AND closed < {cutoff};
+         DELETE FROM composers WHERE session IN (SELECT id FROM sessions WHERE closed IS NOT NULL AND closed < {cutoff});"
     ));
 }
 
@@ -397,12 +595,71 @@ fn apply(c: &Connection, ws: i64, m: Msg, acks: &mut Vec<Sender<()>>) -> rusqlit
         Msg::DraftDelete(path) => {
             c.execute("DELETE FROM drafts WHERE ws = ?1 AND path = ?2", params![ws, path])?;
         }
+        Msg::Composer(session, text) => {
+            if text.is_empty() {
+                c.execute("DELETE FROM composers WHERE session = ?1", params![session])?;
+            } else {
+                c.execute(
+                    "INSERT INTO composers(session, text, updated) VALUES(?1, ?2, ?3)
+                     ON CONFLICT(session) DO UPDATE SET text = excluded.text, updated = excluded.updated",
+                    params![session, text, now_secs()],
+                )?;
+            }
+        }
+        Msg::ChatUpsert { id, agent, title, session, draft } => {
+            c.execute(
+                "INSERT INTO chats(id, ws, agent, title, cli_session, draft, updated)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    cli_session = excluded.cli_session,
+                    draft = excluded.draft,
+                    updated = excluded.updated",
+                params![id, ws, agent, title, session, draft, now_secs()],
+            )?;
+        }
+        Msg::ChatMessage { id, role, body } => {
+            c.execute(
+                "INSERT INTO messages(chat, role, body, ts) VALUES(?1, ?2, ?3, ?4)",
+                params![id, role, body, now_secs()],
+            )?;
+        }
+        Msg::ChatMessageReplace { id, role, old, new } => {
+            c.execute(
+                "UPDATE messages SET body = ?1 WHERE chat = ?2 AND role = ?3 AND body = ?4",
+                params![new, id, role, old],
+            )?;
+        }
+        Msg::ChatDraft { id, text } => {
+            c.execute(
+                "UPDATE chats SET draft = ?1, updated = ?2 WHERE id = ?3 AND ws = ?4",
+                params![text, now_secs(), id, ws],
+            )?;
+        }
+        Msg::ChatClose(id) => {
+            c.execute("DELETE FROM messages WHERE chat = ?1", params![id])?;
+            c.execute("DELETE FROM chats WHERE id = ?1 AND ws = ?2", params![id, ws])?;
+        }
         Msg::Flush(a) => acks.push(a),
     }
     Ok(())
 }
 
 /// Historial de lo escrito (más reciente primero), opcionalmente filtrado por texto.
+/// Carpetas abiertas antes, de la más reciente a la más antigua (solo las que existen).
+pub fn recent_workspaces(db: &Path, limit: usize) -> Vec<String> {
+    let Ok(conn) = Connection::open(db) else { return vec![] };
+    let Ok(mut st) = conn.prepare("SELECT root FROM workspaces ORDER BY last_used DESC LIMIT ?1") else {
+        return vec![];
+    };
+    let rows = st.query_map(params![limit as i64 * 2], |r| r.get::<_, String>(0));
+    let Ok(rows) = rows else { return vec![] };
+    rows.flatten()
+        .filter(|r| Path::new(r).is_dir())
+        .take(limit)
+        .collect()
+}
+
 pub fn history(db: &Path, query: Option<&str>, limit: usize) -> Result<Vec<HistoryRow>, String> {
     let conn = Connection::open(db).map_err(|e| e.to_string())?;
     let pattern = format!("%{}%", query.unwrap_or(""));
@@ -473,6 +730,12 @@ mod tests {
         let (content, updated) = again.load_draft("src/main.rs").unwrap();
         assert_eq!(content, "fn main() {}");
         assert!(updated > 0);
+        s.composer(10, "pregunta a medias");
+        s.flush();
+        assert_eq!(again.load_composer(10).as_deref(), Some("pregunta a medias"));
+        again.composer(10, "");
+        again.flush();
+        assert!(again.load_composer(10).is_none());
         assert_eq!(again.state().get("zoom").map(String::as_str), Some("1"));
         let sess = again.load_sessions();
         assert_eq!(sess.len(), 1);
@@ -530,6 +793,37 @@ mod tests {
         let _s = Store::open_at(&db, Path::new("/p")).unwrap();
         let mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chat_transcript_and_unsent_draft_roundtrip() {
+        let (db, dir) = tmp_db("chat");
+        let s = Store::open_at(&db, Path::new("/proy")).unwrap();
+        s.upsert_chat(7, "codex", "Codex", None, "a medias");
+        s.chat_message(7, "user", "arregla el índice");
+        s.chat_message(7, "assistant", "listo");
+        s.flush();
+
+        let again = Store::open_at(&db, Path::new("/proy")).unwrap();
+        let chats = again.load_chats();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].agent, "codex");
+        assert_eq!(chats[0].draft, "a medias");
+        assert_eq!(chats[0].messages.len(), 2);
+        assert_eq!(chats[0].messages[0].body, "arregla el índice");
+        assert_eq!(chats[0].messages[1].role, "assistant");
+
+        again.upsert_chat(7, "codex", "arregla el índice", Some("sess-1"), "");
+        again.flush();
+        let chats = again.load_chats();
+        assert_eq!(chats[0].cli_session.as_deref(), Some("sess-1"));
+        assert!(chats[0].draft.is_empty());
+        assert_eq!(chats[0].messages.len(), 2, "el upsert no duplica los mensajes");
+
+        again.chat_close(7);
+        again.flush();
+        assert!(again.load_chats().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

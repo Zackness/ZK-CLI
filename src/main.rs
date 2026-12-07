@@ -1,20 +1,29 @@
 mod agents;
 mod app;
+mod chat;
+mod checkpoint;
+mod clipboard;
 mod editor;
+mod finder;
 mod highlight;
+mod knowledge;
 mod persist;
 mod pty;
+mod review;
 mod theme;
 mod tree;
 mod ui;
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crossterm::{
     cursor::SetCursorStyle,
-    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyEventKind, MouseButton, MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -30,6 +39,7 @@ fn restore_terminal() {
         io::stdout(),
         SetCursorStyle::DefaultUserShape,
         DisableBracketedPaste,
+        DisableMouseCapture,
         LeaveAlternateScreen
     );
 }
@@ -40,6 +50,8 @@ Uso: zk-terminal [opciones] [directorio | archivo]
 
   --no-restore         no restaurar la sesión anterior (empieza limpio)
   --history [texto]    imprime el historial guardado (lo que escribiste en agentes y shells)
+  --index [dir]        crea el mapa del proyecto (.zk/INDEX.md y la base vectorial)
+  --search texto       busca fragmentos en ese mapa, sin abrir el IDE
   -h, --help           esta ayuda
 
 Tus datos se guardan en $ZK_DATA_DIR o ~/.local/share/zk-terminal/zk.db";
@@ -77,6 +89,34 @@ fn main() -> io::Result<()> {
                 let q = rest.join(" ");
                 return print_history(if q.is_empty() { None } else { Some(&q) });
             }
+            "--index" => {
+                let dir = args.next().map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+                let root = if dir.is_dir() { dir } else { dir.parent().unwrap_or(Path::new(".")).to_path_buf() };
+                match persist::Store::open(&root).and_then(|s| knowledge::refresh(&s, &root)) {
+                    Ok(n) => println!(
+                        "índice listo: {n} fragmentos en {} , .zk/INDEX.md y .zk/search.tsv",
+                        persist::default_db_path().display()
+                    ),
+                    Err(e) => {
+                        eprintln!("no se pudo indexar: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
+            }
+            "--search" => {
+                let rest: Vec<String> = args.collect();
+                let q = rest.join(" ");
+                if q.is_empty() {
+                    eprintln!("uso: zk-terminal --search texto");
+                    std::process::exit(1);
+                }
+                if let Err(e) = knowledge::print_search(&std::env::current_dir()?, &q) {
+                    eprintln!("no se pudo buscar: {e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             _ => arg = Some(PathBuf::from(a)),
         }
     }
@@ -106,15 +146,19 @@ fn main() -> io::Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     let mut app = App::new(root, open, store, restore);
+    app.start_index();
     if let Some(e) = store_err {
         app.notice = format!("sin persistencia: {e}");
     }
-    let result = run(&mut terminal, &mut app);
-    app.finish();
+    let mut ws = Workspaces { apps: vec![app], active: 0 };
+    let result = run(&mut terminal, &mut ws);
+    for app in &mut ws.apps {
+        app.finish();
+    }
 
     restore_terminal();
     terminal.show_cursor()?;
@@ -125,15 +169,81 @@ fn handle_event(app: &mut App, ev: Event) {
     match ev {
         Event::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
         Event::Paste(text) => app.on_paste(&text),
+        Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => app.on_click(m.column, m.row),
+        Event::Mouse(m) if m.kind == MouseEventKind::Drag(MouseButton::Left) => app.on_drag(m.column, m.row),
+        Event::Mouse(m) if m.kind == MouseEventKind::ScrollUp => app.on_wheel(m.column, m.row, 3),
+        Event::Mouse(m) if m.kind == MouseEventKind::ScrollDown => app.on_wheel(m.column, m.row, -3),
         _ => {}
     }
 }
 
-fn run(terminal: &mut Term, app: &mut App) -> io::Result<()> {
+/// Repos abiertos en esta ventana. Solo se dibuja el activo; los demás siguen
+/// vivos (terminales, agentes, chats) y se puede volver con Alt+O.
+struct Workspaces {
+    apps: Vec<App>,
+    active: usize,
+}
+
+impl Workspaces {
+    fn switch(&mut self, target: PathBuf) {
+        self.apps[self.active].persist_tick(true);
+        if let Some(i) = self.apps.iter().position(|a| a.tree.root == target) {
+            self.active = i;
+        } else {
+            let (store, err) = if cfg!(test) {
+                (None, None)
+            } else {
+                match persist::Store::open(&target) {
+                    Ok(s) => (Some(s), None),
+                    Err(e) => (None, Some(e)),
+                }
+            };
+            let mut app = App::new(target, None, store, true);
+            app.start_index();
+            if let Some(e) = err {
+                app.notice = format!("sin persistencia: {e}");
+            }
+            self.apps.push(app);
+            self.active = self.apps.len() - 1;
+        }
+        let n = self.apps.len();
+        let app = &mut self.apps[self.active];
+        let name = app.tree.root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        if app.notice.is_empty() {
+            app.notice = format!("Repo {name} · {n} abiertos · Alt+O para cambiar");
+        }
+    }
+
+    /// Lo que el repo activo necesita saber de los demás.
+    fn share(&mut self) {
+        let roots: Vec<PathBuf> = self.apps.iter().map(|a| a.tree.root.clone()).collect();
+        let alive: Vec<usize> = self.apps.iter().map(|a| a.sessions_alive()).collect();
+        let others = alive.iter().sum::<usize>() - alive[self.active];
+        let app = &mut self.apps[self.active];
+        app.open_roots = roots;
+        app.others_alive = others;
+    }
+
+    /// Mantiene al día los repos en segundo plano. Devuelve si hay que redibujar.
+    fn tick_background(&mut self) {
+        for (i, a) in self.apps.iter_mut().enumerate() {
+            if i != self.active {
+                a.terms.take_dirty();
+                a.agents.take_dirty();
+                a.poll_chat();
+                a.persist_tick(false);
+            }
+        }
+    }
+}
+
+fn run(terminal: &mut Term, ws: &mut Workspaces) -> io::Result<()> {
     let mut last_insert: Option<bool> = None;
     let mut needs_draw = true;
 
     loop {
+        ws.share();
+        let app = &mut ws.apps[ws.active];
         if needs_draw {
             terminal.draw(|frame| ui::draw(frame, app))?;
             needs_draw = false;
@@ -162,8 +272,15 @@ fn run(terminal: &mut Term, app: &mut App) -> io::Result<()> {
         }
 
         // `|` (no `||`) para consumir las marcas de ambos grupos de PTY.
-        if app.terms.take_dirty() | app.agents.take_dirty() {
+        if app.terms.take_dirty() | app.agents.take_dirty() | app.poll_chat() {
             needs_draw = true;
+        }
+
+        if app.notice.is_empty() {
+            if let Some(note) = app.take_kb_note() {
+                app.notice = note;
+                needs_draw = true;
+            }
         }
 
         app.persist_tick(false);
@@ -171,6 +288,54 @@ fn run(terminal: &mut Term, app: &mut App) -> io::Result<()> {
         if app.should_quit {
             break;
         }
+        if let Some(target) = app.switch_to.take() {
+            ws.switch(target);
+            needs_draw = true;
+        }
+        ws.tick_background();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn switching_repos_keeps_each_one_alive_with_its_state() {
+        let base = std::env::temp_dir().join(format!("zk-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b) = (base.join("repo-a"), base.join("repo-b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("a.txt"), "uno\n").unwrap();
+        let a = std::fs::canonicalize(&a).unwrap();
+        let b = std::fs::canonicalize(&b).unwrap();
+        let mut ws = Workspaces { apps: vec![App::new(a.clone(), Some(a.join("a.txt")), None, false)], active: 0 };
+        // Editar en A sin guardar.
+        ws.apps[0].on_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+        assert_eq!(ws.apps[0].editor.lines[0], "Xuno");
+
+        // Alt+O con una ruta escrita cambia a B.
+        ws.share();
+        ws.apps[0].on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT));
+        assert!(ws.apps[0].picker.is_some());
+        for c in b.to_string_lossy().chars() {
+            ws.apps[0].on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        ws.apps[0].on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let target = ws.apps[0].switch_to.take().expect("debe pedir el cambio");
+        ws.switch(target);
+        assert_eq!(ws.apps.len(), 2);
+        assert_eq!(ws.apps[ws.active].tree.root, b);
+
+        // Volver a A: es la misma instancia, con su edición sin guardar intacta.
+        ws.switch(a.clone());
+        assert_eq!(ws.active, 0);
+        assert_eq!(ws.apps[0].editor.lines[0], "Xuno");
+        ws.share();
+        assert_eq!(ws.apps[0].open_roots, vec![a, b]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

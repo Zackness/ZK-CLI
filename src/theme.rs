@@ -1,70 +1,211 @@
 use ratatui::style::{Color, Modifier, Style};
 
-/// Paleta terminal: contraste alto, sin “glow”, acento cian sobre fondo oscuro.
-pub struct Theme;
+const BLACK: Color = Color::Rgb(0, 0, 0);
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb(r, g, b)
+}
+
+/// Paleta de la interfaz. El lienzo (`bg` y `bar_bg`) es negro en todos los temas;
+/// lo que cambia es el acento, la línea actual y la selección.
+#[derive(Debug, Clone, Copy)]
+pub struct Theme {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub hint: &'static str,
+    pub fg: Color,
+    pub fg_dim: Color,
+    pub fg_bright: Color,
+    pub accent: Color,
+    pub accent_alt: Color,
+    pub warn: Color,
+    pub ok: Color,
+    pub bg: Color,
+    pub bar_bg: Color,
+    pub bar_fg: Color,
+    pub line_bg: Color,
+    pub select_bg: Color,
+}
+
+const fn theme(
+    id: &'static str,
+    name: &'static str,
+    hint: &'static str,
+    accent: Color,
+    accent_alt: Color,
+    line_bg: Color,
+    select_bg: Color,
+) -> Theme {
+    Theme {
+        id,
+        name,
+        hint,
+        fg: rgb(176, 176, 176),
+        fg_dim: rgb(110, 110, 110),
+        fg_bright: rgb(236, 236, 236),
+        accent,
+        accent_alt,
+        warn: rgb(240, 196, 96),
+        ok: rgb(126, 214, 140),
+        bg: BLACK,
+        bar_bg: BLACK,
+        bar_fg: rgb(230, 230, 230),
+        line_bg,
+        select_bg,
+    }
+}
+
+pub const THEMES: &[Theme] = &[
+    theme(
+        "negro",
+        "Negro",
+        "cian",
+        rgb(80, 210, 220),
+        rgb(150, 236, 242),
+        rgb(16, 22, 24),
+        rgb(0, 42, 48),
+    ),
+    theme(
+        "monocromo",
+        "Monocromo",
+        "gris",
+        rgb(210, 210, 210),
+        rgb(255, 255, 255),
+        rgb(22, 22, 22),
+        rgb(42, 42, 42),
+    ),
+    theme(
+        "medianoche",
+        "Medianoche",
+        "azul",
+        rgb(110, 168, 255),
+        rgb(176, 208, 255),
+        rgb(12, 16, 28),
+        rgb(16, 32, 64),
+    ),
+    theme(
+        "ambar",
+        "Ámbar",
+        "ámbar",
+        rgb(255, 176, 64),
+        rgb(255, 214, 140),
+        rgb(26, 18, 8),
+        rgb(56, 36, 8),
+    ),
+    theme(
+        "esmeralda",
+        "Esmeralda",
+        "verde",
+        rgb(72, 214, 150),
+        rgb(160, 240, 196),
+        rgb(8, 24, 16),
+        rgb(8, 48, 32),
+    ),
+    theme(
+        "violeta",
+        "Violeta",
+        "violeta",
+        rgb(196, 148, 255),
+        rgb(224, 196, 255),
+        rgb(22, 14, 30),
+        rgb(46, 24, 64),
+    ),
+    theme(
+        "carmesi",
+        "Carmesí",
+        "rojo",
+        rgb(255, 108, 132),
+        rgb(255, 176, 186),
+        rgb(28, 10, 14),
+        rgb(64, 16, 24),
+    ),
+];
 
 impl Theme {
-    pub const FG: Color = Color::Gray;
-    pub const FG_DIM: Color = Color::DarkGray;
-    pub const FG_BRIGHT: Color = Color::White;
-    pub const ACCENT: Color = Color::Cyan;
-    pub const ACCENT_ALT: Color = Color::LightCyan;
-    pub const WARN: Color = Color::Yellow;
-    pub const OK: Color = Color::Green;
-    pub const BAR_BG: Color = Color::Rgb(20, 24, 28);
-    pub const BAR_FG: Color = Color::White;
+    pub fn by_id(id: &str) -> &'static Theme {
+        THEMES.iter().find(|t| t.id == id).unwrap_or(&THEMES[0])
+    }
 
-    pub fn title_bar() -> Style {
+    pub fn index_of(id: &str) -> usize {
+        THEMES.iter().position(|t| t.id == id).unwrap_or(0)
+    }
+
+    pub fn surface(&self) -> Style {
+        Style::default().fg(self.fg).bg(self.bg)
+    }
+
+    pub fn title_bar(&self) -> Style {
         Style::default()
-            .fg(Self::ACCENT_ALT)
-            .bg(Self::BAR_BG)
+            .fg(self.accent_alt)
+            .bg(self.bar_bg)
             .add_modifier(Modifier::BOLD)
     }
 
-    pub fn status_bar() -> Style {
-        Style::default().fg(Self::BAR_FG).bg(Self::BAR_BG)
+    pub fn status_bar(&self) -> Style {
+        Style::default().fg(self.bar_fg).bg(self.bar_bg)
     }
 
-    pub fn status_key() -> Style {
+    pub fn status_key(&self) -> Style {
         Style::default()
-            .fg(Self::ACCENT)
-            .bg(Self::BAR_BG)
+            .fg(self.accent)
+            .bg(self.bar_bg)
             .add_modifier(Modifier::BOLD)
     }
 
-    pub fn border_active() -> Style {
+    pub fn border_active(&self) -> Style {
         Style::default()
-            .fg(Self::ACCENT)
+            .fg(self.accent)
+            .bg(self.bg)
             .add_modifier(Modifier::BOLD)
     }
 
-    pub fn border_inactive() -> Style {
-        Style::default().fg(Self::FG_DIM)
+    pub fn border_inactive(&self) -> Style {
+        Style::default().fg(self.fg_dim).bg(self.bg)
     }
 
-    pub fn title_active() -> Style {
+    pub fn title_active(&self) -> Style {
         Style::default()
-            .fg(Self::ACCENT_ALT)
+            .fg(self.accent_alt)
+            .bg(self.bg)
             .add_modifier(Modifier::BOLD)
     }
 
-    pub fn title_inactive() -> Style {
-        Style::default().fg(Self::FG)
+    pub fn title_inactive(&self) -> Style {
+        Style::default().fg(self.fg).bg(self.bg)
     }
 
-    pub fn muted() -> Style {
-        Style::default().fg(Self::FG_DIM)
+    pub fn muted(&self) -> Style {
+        Style::default().fg(self.fg_dim).bg(self.bg)
     }
 
-    pub fn body() -> Style {
-        Style::default().fg(Self::FG_BRIGHT)
+    pub fn body(&self) -> Style {
+        Style::default().fg(self.fg_bright).bg(self.bg)
     }
 
-    pub fn selected() -> Style {
+    pub fn selected(&self) -> Style {
         Style::default()
-            .fg(Self::FG_BRIGHT)
-            .bg(Color::Rgb(30, 40, 48))
+            .fg(self.fg_bright)
+            .bg(self.select_bg)
             .add_modifier(Modifier::BOLD)
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_theme_is_black_and_unique() {
+        let mut ids = std::collections::HashSet::new();
+        assert!(!THEMES.is_empty());
+        for t in THEMES {
+            assert_eq!(t.bg, BLACK, "{}", t.id);
+            assert_eq!(t.bar_bg, BLACK, "{}", t.id);
+            assert!(ids.insert(t.id), "id repetido: {}", t.id);
+            assert!(ids.insert(t.name), "nombre repetido: {}", t.name);
+        }
+        assert_eq!(Theme::by_id("no-existe").id, "negro");
+        assert_eq!(Theme::by_id("ambar").name, "Ámbar");
+        assert_eq!(Theme::index_of("violeta"), 5);
+    }
 }

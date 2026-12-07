@@ -38,6 +38,10 @@ pub struct PtySession {
     input_buf: String,
     /// La línea se editó de formas que no podemos seguir (Tab, flechas…).
     input_tainted: bool,
+    /// Último borrador sin enviar que ya está en SQLite.
+    composer_saved: String,
+    composer_dirty: bool,
+    composer_changed: Instant,
     pub rows: u16,
     pub cols: u16,
     scroll: usize,
@@ -131,6 +135,9 @@ impl PtySession {
             last_snap: Instant::now(),
             input_buf: String::new(),
             input_tainted: false,
+            composer_saved: String::new(),
+            composer_dirty: false,
+            composer_changed: Instant::now(),
             rows,
             cols,
             scroll: 0,
@@ -166,9 +173,11 @@ impl PtySession {
     }
 
     fn track_input(&mut self, key: &KeyEvent) {
-        if self.store.is_none() {
+        if self.store.is_none() || self.echo_disabled() {
             return;
         }
+        self.composer_dirty = true;
+        self.composer_changed = Instant::now();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
@@ -217,7 +226,57 @@ impl PtySession {
         }
         if let Some(store) = &self.store {
             store.input(self.id, text);
+            store.composer(self.id, "");
         }
+        self.composer_saved.clear();
+        self.composer_dirty = false;
+    }
+
+    /// Lo que hay escrito y todavía no se envió.
+    fn current_composer(&self) -> String {
+        let typed = self.input_buf.trim();
+        if !typed.is_empty() && !self.input_tainted {
+            return typed.to_string();
+        }
+        if self.input_tainted {
+            let cleaned = strip_prompt(&self.cursor_row_text());
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        typed.to_string()
+    }
+
+    fn persist_composer(&mut self, force: bool) {
+        if self.store.is_none() || self.id == 0 || !self.composer_dirty {
+            return;
+        }
+        if !force && self.composer_changed.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        let text = self.current_composer();
+        self.composer_dirty = false;
+        if text == self.composer_saved {
+            return;
+        }
+        if let Some(store) = &self.store {
+            store.composer(self.id, &text);
+        }
+        self.composer_saved = text;
+    }
+
+    /// Deja el borrador en la línea del shell, sin pulsar Enter.
+    pub fn preload_composer(&mut self, text: &str) {
+        let safe: String = text.chars().filter(|c| *c != '\n' && *c != '\r').take(4000).collect();
+        let safe = safe.trim().to_string();
+        if safe.is_empty() {
+            return;
+        }
+        self.write_bytes(safe.as_bytes());
+        self.input_buf = safe.clone();
+        self.input_tainted = false;
+        self.composer_saved = safe;
+        self.composer_dirty = false;
     }
 
     /// Texto plano de las últimas líneas (historial + pantalla), sin alterar la vista actual.
@@ -249,6 +308,7 @@ impl PtySession {
 
     /// Guarda la pantalla de la sesión si cambió (como mucho cada 2 s, o ya si `force`).
     pub fn persist(&mut self, force: bool) {
+        self.persist_composer(force);
         if self.store.is_none() || !self.snap_dirty.load(Ordering::Acquire) {
             return;
         }
@@ -406,7 +466,7 @@ impl Terminals {
 
     /// Reabre una sesión guardada: muestra su última pantalla, abre un shell nuevo en la
     /// misma carpeta y deja el comando del agente escrito (sin Enter) para relanzarlo.
-    pub fn spawn_restored(&mut self, stored: &StoredSession) -> io::Result<()> {
+    pub fn spawn_restored(&mut self, stored: &StoredSession) -> io::Result<bool> {
         self.counter += 1;
         let cwd = if Path::new(&stored.cwd).is_dir() {
             PathBuf::from(&stored.cwd)
@@ -418,15 +478,23 @@ impl Terminals {
         if let Some(text) = &stored.snapshot {
             s.preload_text(text);
         }
-        if !stored.command.is_empty() {
-            s.write_bytes(stored.command.as_bytes()); // sin Enter: tú decides si relanzarlo
-        }
+        let draft = self.store.as_ref().and_then(|st| st.load_composer(stored.id));
+        let had_draft = if let Some(text) = draft {
+            s.preload_composer(&text);
+            true
+        } else if !stored.command.is_empty() {
+            // Sin Enter: tú decides si relanzas el agente.
+            s.write_bytes(stored.command.as_bytes());
+            false
+        } else {
+            false
+        };
         if let Some(store) = &self.store {
             store.session_open(stored.id, self.kind, &stored.title, &cwd.to_string_lossy(), &stored.command, self.sessions.len());
         }
         self.sessions.push(s);
         self.active = self.sessions.len() - 1;
-        Ok(())
+        Ok(had_draft)
     }
 
     /// Guarda la pantalla de las sesiones que cambiaron (ver `PtySession::persist`).
@@ -470,6 +538,20 @@ impl Terminals {
         }
         any
     }
+}
+
+/// Quita el prompt del shell (`user@host:~/p$ `, `❯ `) y deja solo lo escrito.
+fn strip_prompt(line: &str) -> String {
+    let line = line.trim();
+    for mark in ["❯ ", "$ ", "# ", "% ", "› "] {
+        if let Some(i) = line.rfind(mark) {
+            return line[i + mark.len()..].trim().to_string();
+        }
+    }
+    if line.contains('@') && (line.ends_with('$') || line.ends_with('%') || line.ends_with('#')) {
+        return String::new();
+    }
+    line.to_string()
 }
 
 /// Traduce una tecla de crossterm a los bytes que espera un terminal xterm.
@@ -586,6 +668,14 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }
+    }
+
+    #[test]
+    fn strips_the_shell_prompt_from_an_unsent_line() {
+        assert_eq!(strip_prompt("zack@host:~/ZK-CLI$ hola"), "hola");
+        assert_eq!(strip_prompt("❯ sigue sin enviar"), "sigue sin enviar");
+        assert_eq!(strip_prompt("zack@host:~/ZK-CLI$"), "");
+        assert_eq!(strip_prompt("texto suelto"), "texto suelto");
     }
 
     #[test]

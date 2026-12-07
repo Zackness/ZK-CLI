@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::agents::PRESETS;
 use crate::editor::{Editor, Mode};
-use crate::persist::Store;
+use crate::persist::{Store, StoredChat};
 use crate::pty::Terminals;
+use crate::theme::{Theme, THEMES};
 use crate::tree::FileTree;
 
 /// Disposición:  Agentes IA | Editor (arriba) + Terminal (abajo) | Archivos
@@ -57,6 +59,26 @@ pub enum Dir {
     Down,
 }
 
+/// Qué hace un clic en esa zona de la pantalla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneKind {
+    Panel(Panel),
+    Tab { panel: Panel, index: usize },
+    NewAgent,
+    NewTerm,
+    OpenChat(i64),
+    PickPreset(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Zone {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub kind: ZoneKind,
+}
+
 pub struct App {
     pub active_panel: Panel,
     pub should_quit: bool,
@@ -73,6 +95,54 @@ pub struct App {
     pub zoom: bool,
     /// Selector de agente abierto (índice seleccionado).
     pub launcher: Option<usize>,
+    /// Fila marcada en el listado de chats.
+    pub agent_pick: usize,
+    /// Conversaciones propias. La interfaz es de zk; el CLI corre por debajo.
+    pub chats: Vec<StoredChat>,
+    /// Chat abierto. None = listado.
+    pub open_chat: Option<i64>,
+    /// Texto que se está escribiendo y todavía no se envió.
+    pub composer: String,
+    /// Líneas del historial ocultas por debajo (0 = seguir el final).
+    pub chat_scroll: u16,
+    /// Líneas que tenía el chat en el último dibujo: si llega texto mientras lees
+    /// más arriba, la vista se queda quieta.
+    pub chat_lines: usize,
+    /// El panel de agentes muestra un PTY (instalador), no el chat.
+    pub show_agent_pty: bool,
+    pub(crate) chat_job: Option<crate::chat::Running>,
+    /// Repo sombra para los puntos de restauración (se crea al primer turno).
+    shadow: Option<crate::checkpoint::Shadow>,
+    /// Revisión de cambios abierta (Ctrl+D en el chat).
+    pub review: Option<crate::review::Review>,
+    /// Editor estilo Vim (Alt+V) en vez de estilo VS Code. Preferencia global.
+    pub vim: bool,
+    /// Búsqueda en el archivo abierta (Ctrl+F): el texto buscado.
+    pub find: Option<String>,
+    /// Zona del texto del editor en pantalla (x, y, ancho, alto), para el ratón.
+    pub editor_text: (u16, u16, u16, u16),
+    /// Selector abierto: archivos (Ctrl+P) o repos (Alt+O).
+    pub picker: Option<crate::finder::Picker>,
+    /// Archivos abiertos hace poco (relativos), los primeros en Ctrl+P.
+    recent_files: Vec<String>,
+    /// Repos abiertos en esta ventana (los pone el bucle principal).
+    pub open_roots: Vec<PathBuf>,
+    /// Sesiones vivas en los otros repos abiertos (para avisar al salir).
+    pub others_alive: usize,
+    /// Repo elegido en Alt+O: el bucle principal cambia a él.
+    pub switch_to: Option<PathBuf>,
+    composer_dirty_at: Option<Instant>,
+    draft_saved: String,
+    /// Zonas clicables del último dibujo (pestañas, botón nuevo, paneles).
+    pub zones: Vec<Zone>,
+    /// Configuración de tema abierta (índice en `THEMES`). No se guarda hasta confirmar.
+    pub settings: Option<usize>,
+    /// Agente elegido que no está instalado (índice en `PRESETS`).
+    pub installer: Option<usize>,
+    /// Aviso del índice del proyecto, cuando el hilo de fondo termina.
+    kb_rx: Option<Receiver<String>>,
+    /// Tema confirmado.
+    pub theme: &'static Theme,
     pub tree: FileTree,
     pub editor: Editor,
     /// Sesiones de agentes IA (panel izquierdo).
@@ -161,6 +231,14 @@ impl App {
             shown[active_panel as usize] = true;
         }
 
+        let theme = Theme::by_id(saved.get("theme").map(String::as_str).unwrap_or("negro"));
+        let vim = !cfg!(test) && crate::persist::pref("vim").as_deref() == Some("1");
+        if vim {
+            let (cy, cx) = (editor.cy, editor.cx);
+            editor.set_vim(true);
+            editor.set_cursor(cy, cx);
+        }
+
         let mut app = Self {
             active_panel,
             should_quit: false,
@@ -175,6 +253,31 @@ impl App {
             shown,
             zoom,
             launcher: None,
+            agent_pick: 0,
+            chats: Vec::new(),
+            open_chat: None,
+            composer: String::new(),
+            chat_scroll: 0,
+            chat_lines: 0,
+            show_agent_pty: false,
+            chat_job: None,
+            shadow: None,
+            review: None,
+            vim,
+            find: None,
+            editor_text: (0, 0, 0, 0),
+            picker: None,
+            recent_files: Vec::new(),
+            open_roots: Vec::new(),
+            others_alive: 0,
+            switch_to: None,
+            composer_dirty_at: None,
+            draft_saved: String::new(),
+            zones: Vec::new(),
+            settings: None,
+            installer: None,
+            kb_rx: None,
+            theme,
             tree,
             editor,
             agents: Terminals::new("agent", store.clone()),
@@ -195,14 +298,28 @@ impl App {
 
         if restore {
             if let Some(st) = app.store.clone() {
+                app.chats = st.load_chats();
+                if let Some(id) = saved.get("chat").and_then(|v| v.parse::<i64>().ok()) {
+                    if let Some(c) = app.chats.iter().find(|c| c.id == id) {
+                        app.composer = c.draft.clone();
+                        app.draft_saved = c.draft.clone();
+                        app.open_chat = Some(id);
+                    }
+                }
                 let mut restored = 0;
+                let mut drafts = 0;
                 for s in st.load_sessions() {
-                    let res = match s.kind.as_str() {
-                        "agent" => app.agents.spawn_restored(&s),
-                        _ => app.terms.spawn_restored(&s),
-                    };
-                    if res.is_ok() {
+                    if s.kind == "agent" {
+                        // El chat propio sustituye al TUI del CLI. No lo relanzamos.
+                        st.session_close(s.id);
+                        continue;
+                    }
+                    let res = app.terms.spawn_restored(&s);
+                    if let Ok(had_draft) = res {
                         restored += 1;
+                        if had_draft {
+                            drafts += 1;
+                        }
                     }
                 }
                 let idx = |k: &str| saved.get(k).and_then(|v| v.parse::<usize>().ok());
@@ -213,7 +330,11 @@ impl App {
                     app.terms.active = i.min(app.terms.sessions.len().saturating_sub(1));
                 }
                 if restored > 0 && app.editor.message.is_empty() {
-                    app.notice = format!("sesión restaurada: {restored} pestaña(s)");
+                    app.notice = if drafts > 0 {
+                        format!("sesión restaurada: {restored} pestaña(s), {drafts} borrador(es) sin enviar")
+                    } else {
+                        format!("sesión restaurada: {restored} pestaña(s)")
+                    };
                 }
             }
         }
@@ -267,6 +388,11 @@ impl App {
             ("cx", self.editor.cx.to_string()),
             ("agents_active", self.agents.active.to_string()),
             ("terms_active", self.terms.active.to_string()),
+            ("theme", self.theme.id.to_string()),
+            (
+                "chat",
+                self.open_chat.map(|id| id.to_string()).unwrap_or_default(),
+            ),
         ]
     }
 
@@ -305,6 +431,19 @@ impl App {
             }
         }
 
+        if let Some(id) = self.open_chat {
+            let dirty = self.composer_dirty_at;
+            let due = dirty.is_some_and(|t| force || now.duration_since(t) >= Duration::from_millis(400));
+            if due && self.composer != self.draft_saved {
+                store.chat_draft(id, &self.composer);
+                self.draft_saved = self.composer.clone();
+                self.composer_dirty_at = None;
+                if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+                    c.draft = self.composer.clone();
+                }
+            }
+        }
+
         // Pantalla de agentes y terminales.
         self.agents.persist(force);
         self.terms.persist(force);
@@ -312,6 +451,9 @@ impl App {
 
     /// Cierre ordenado: guarda todo y espera a que esté en disco.
     pub fn finish(&mut self) {
+        if let Some(job) = &self.chat_job {
+            job.cancel();
+        }
         let Some(store) = self.store.clone() else { return };
         if self.quit_discard {
             // Se eligió salir sin guardar: no se conserva el borrador.
@@ -341,7 +483,12 @@ impl App {
     }
 
     pub fn is_inserting(&self) -> bool {
-        self.active_panel == Panel::Editor && self.editor.mode == Mode::Insert
+        (self.active_panel == Panel::Editor && self.editor.mode.writes())
+            || (self.active_panel == Panel::Agents && self.open_chat.is_some() && !self.show_agent_pty)
+    }
+
+    pub fn chat_busy(&self) -> bool {
+        self.chat_job.is_some()
     }
 
     pub fn pty(&self, p: Panel) -> &Terminals {
@@ -494,26 +641,504 @@ impl App {
 
     fn spawn_agent(&mut self, preset: usize) {
         let Some(p) = PRESETS.get(preset) else { return };
+        self.launcher = None;
+        if p.command.is_empty() {
+            self.spawn_shell();
+            return;
+        }
+        if !crate::agents::is_installed(p.command) {
+            self.installer = Some(preset);
+            self.shown[Panel::Agents as usize] = true;
+            self.active_panel = Panel::Agents;
+            return;
+        }
+        self.create_chat(p.command, p.name);
+    }
+
+    fn create_chat(&mut self, agent: &str, name: &str) {
+        let id = crate::persist::new_session_id();
+        if let Some(st) = &self.store {
+            st.upsert_chat(id, agent, name, None, "");
+            st.flush();
+        }
+        self.chats.push(StoredChat {
+            id,
+            agent: agent.into(),
+            title: name.into(),
+            cli_session: None,
+            draft: String::new(),
+            messages: Vec::new(),
+        });
+        self.show_agent_pty = false;
+        self.enter_chat(id);
+    }
+
+    fn enter_chat(&mut self, id: i64) {
+        if let Some(c) = self.chats.iter().find(|c| c.id == id) {
+            self.composer = c.draft.clone();
+            self.draft_saved = c.draft.clone();
+        }
+        self.open_chat = Some(id);
+        self.chat_scroll = 0;
+        self.composer_dirty_at = None;
+        self.show_agent_pty = false;
+        self.shown[Panel::Agents as usize] = true;
+        self.active_panel = Panel::Agents;
+    }
+
+    fn stash_draft(&mut self) {
+        let Some(id) = self.open_chat else { return };
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+            c.draft = self.composer.clone();
+        }
+        if self.composer != self.draft_saved {
+            if let Some(st) = &self.store {
+                st.chat_draft(id, &self.composer);
+            }
+            self.draft_saved = self.composer.clone();
+        }
+        self.composer_dirty_at = None;
+    }
+
+    fn touch_composer(&mut self) {
+        self.composer_dirty_at = Some(Instant::now());
+        if let Some(id) = self.open_chat {
+            if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+                c.draft = self.composer.clone();
+            }
+        }
+    }
+
+    fn send_chat(&mut self) {
+        let Some(id) = self.open_chat else { return };
+        if let Some(job) = &mut self.chat_job {
+            if job.chat_id == id && !job.questions.is_empty() {
+                let choice = self.composer.trim().strip_prefix('/').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
+                if choice.is_some_and(|index| job.choose(index)) {
+                    self.composer.clear();
+                    self.touch_composer();
+                    self.notice = "Respuesta enviada al agente".into();
+                } else {
+                    self.notice = "Escribe la opción mostrada, por ejemplo /1, y pulsa Enter".into();
+                }
+            } else {
+                self.notice = "espera a que termine la respuesta".into();
+            }
+            return;
+        }
+        let text = self.composer.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(idx) = self.chats.iter().position(|c| c.id == id) else { return };
+        let agent = self.chats[idx].agent.clone();
+        let session = self.chats[idx].cli_session.clone();
+        let prior: Vec<(String, String)> = self.chats[idx]
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.body.clone()))
+            .collect();
+        let prompt = crate::chat::compose_prompt(&prior, &text, session.is_some());
+        self.chats[idx].messages.push(crate::persist::StoredMsg {
+            role: "user".into(),
+            body: text.clone(),
+        });
+        let preset = PRESETS.iter().find(|p| p.command == agent).map(|p| p.name);
+        if self.chats[idx].messages.len() == 1 || preset == Some(self.chats[idx].title.as_str()) {
+            self.chats[idx].title = text.chars().take(42).collect::<String>().replace('\n', " ");
+        }
+        let title = self.chats[idx].title.clone();
+        self.composer.clear();
+        self.chats[idx].draft.clear();
+        self.draft_saved.clear();
+        self.composer_dirty_at = None;
+        self.chat_scroll = 0;
+        if let Some(st) = &self.store {
+            st.upsert_chat(id, &agent, &title, session.as_deref(), "");
+            st.chat_message(id, "user", &text);
+            st.flush();
+        }
         let cwd = self.tree.root.clone();
-        let name = if p.command.is_empty() { "shell" } else { p.command };
-        let initial = if p.command.is_empty() { None } else { Some(p.command) };
-        match self.agents.spawn(&cwd, Some(name), initial) {
+        let shadow = self.checkpoints();
+        self.chat_job = Some(crate::chat::start(id, &agent, cwd, prompt, session, shadow));
+        let label = preset.unwrap_or("el agente");
+        self.notice = format!("{label} está respondiendo — la conversación ya quedó guardada");
+    }
+
+    pub fn poll_chat(&mut self) -> bool {
+        let Some(job) = &mut self.chat_job else { return false };
+        let result = match job.poll() {
+            crate::chat::Poll::Pending => return false,
+            crate::chat::Poll::Changed => return true,
+            crate::chat::Poll::Done(r) => r,
+            crate::chat::Poll::Gone => {
+                self.chat_job = None;
+                return true;
+            }
+        };
+        let id = job.chat_id;
+        self.chat_job = None;
+        let Some(c) = self.chats.iter_mut().find(|c| c.id == id) else { return true };
+        if let Some(sid) = &result.session {
+            c.cli_session = Some(sid.clone());
+        }
+        let role = if result.failed { "error" } else { "assistant" };
+        c.messages.push(crate::persist::StoredMsg {
+            role: role.into(),
+            body: result.text.clone(),
+        });
+        let title = c.title.clone();
+        let agent = c.agent.clone();
+        let session = c.cli_session.clone();
+        let draft = c.draft.clone();
+        let summary = result.checkpoint.as_ref().and_then(|(before, after)| {
+            let shadow = self.shadow.as_ref()?;
+            let mut changes = shadow.changes(before, after).ok()?;
+            changes.sort_by(|a, b| a.path.cmp(&b.path));
+            (!changes.is_empty()).then(|| crate::review::summary_body(before, after, &changes))
+        });
+        if let Some(body) = &summary {
+            if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+                c.messages.push(crate::persist::StoredMsg { role: "changes".into(), body: body.clone() });
+            }
+            if self.open_chat == Some(id) {
+                self.notice = "El agente cambió archivos · Ctrl+D para revisar".into();
+            }
+        }
+        if let Some(st) = &self.store {
+            st.chat_message(id, role, &result.text);
+            if let Some(body) = &summary {
+                st.chat_message(id, "changes", body);
+            }
+            st.upsert_chat(id, &agent, &title, session.as_deref(), &draft);
+            st.flush();
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_checkpoints(&mut self, shadow: crate::checkpoint::Shadow) {
+        self.shadow = Some(shadow);
+    }
+
+    /// Puntos de restauración del proyecto (no en los tests sin agente real).
+    fn checkpoints(&mut self) -> Option<crate::checkpoint::Shadow> {
+        if cfg!(test) && std::env::var_os("ZK_CHAT_LIVE").is_none() {
+            return None;
+        }
+        if self.shadow.is_none() {
+            match crate::checkpoint::Shadow::open(&crate::persist::data_dir(), &self.tree.root) {
+                Ok(s) => self.shadow = Some(s),
+                Err(e) => self.notice = format!("Sin puntos de restauración: {e}"),
+            }
+        }
+        self.shadow.clone()
+    }
+
+    /// Abre la revisión del último turno con cambios del chat abierto.
+    fn open_review(&mut self) {
+        let Some(id) = self.open_chat else { return };
+        let Some(chat) = self.chats.iter().find(|c| c.id == id) else { return };
+        let Some((index, body)) = chat
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.role == "changes")
+            .map(|(i, m)| (i, m.body.clone()))
+        else {
+            self.notice = "Este chat todavía no tiene cambios del agente para revisar".into();
+            return;
+        };
+        if self.shadow.is_none() {
+            self.shadow = crate::checkpoint::Shadow::open(&crate::persist::data_dir(), &self.tree.root).ok();
+        }
+        let Some(shadow) = self.shadow.clone() else {
+            self.notice = "No se pudo abrir los puntos de restauración (¿está git instalado?)".into();
+            return;
+        };
+        match crate::review::Review::from_message(shadow, id, index, &body) {
+            Ok(r) => self.review = Some(r),
+            Err(e) => self.notice = format!("No se pudo abrir la revisión: {e}"),
+        }
+    }
+
+    fn review_key(&mut self, key: KeyEvent) {
+        let Some(r) = self.review.as_mut() else { return };
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        r.note.clear();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.review = None;
+                return;
+            }
+            KeyCode::Up | KeyCode::Char('k') => r.move_file(-1),
+            KeyCode::Down | KeyCode::Char('j') => r.move_file(1),
+            KeyCode::Tab | KeyCode::Char('n') => r.move_hunk(1),
+            KeyCode::BackTab | KeyCode::Char('p') => r.move_hunk(-1),
+            KeyCode::PageDown => r.scroll += 10,
+            KeyCode::PageUp => r.scroll = r.scroll.saturating_sub(10),
+            KeyCode::Char('a') if !shift => r.accept_file(),
+            KeyCode::Char('r') if !shift => r.reject_file(),
+            KeyCode::Char('x') => r.reject_hunk(),
+            KeyCode::Char('A') => r.accept_all(),
+            KeyCode::Char('R') => r.reject_all(),
+            KeyCode::Enter | KeyCode::Char('e') => {
+                let path = r.current().map(|f| self.tree.root.join(&f.change.path));
+                self.review = None;
+                if let Some(p) = path.filter(|p| p.is_file()) {
+                    self.open_file(p);
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.sync_review();
+    }
+
+    /// Guarda las decisiones en el resumen del chat y recarga el editor si su archivo cambió.
+    fn sync_review(&mut self) {
+        let Some(r) = self.review.as_mut() else { return };
+        let touched = std::mem::take(&mut r.touched);
+        let (chat_id, index, body) = (r.chat_id, r.msg_index, r.body());
+        if let Some(m) = self
+            .chats
+            .iter_mut()
+            .find(|c| c.id == chat_id)
+            .and_then(|c| c.messages.get_mut(index))
+        {
+            if m.body != body {
+                if let Some(st) = &self.store {
+                    st.chat_message_replace(chat_id, "changes", &m.body, &body);
+                }
+                m.body = body;
+            }
+        }
+        let open = self.editor.path.clone();
+        if let Some(open) = open {
+            if touched.iter().any(|p| self.tree.root.join(p) == open) {
+                if self.editor.dirty {
+                    if let Some(r) = self.review.as_mut() {
+                        r.note.push_str(" · el editor tiene cambios sin guardar de ese archivo");
+                    }
+                } else if let Ok(mut e) = Editor::open(&open) {
+                    let (cy, cx) = (self.editor.cy, self.editor.cx);
+                    e.set_vim(self.vim);
+                    e.set_cursor(cy, cx);
+                    self.editor = e;
+                }
+            }
+        }
+    }
+
+    /// `install` escribe el instalador oficial en la terminal y lo ejecuta.
+    fn launch_preset(&mut self, preset: usize, install: bool) {
+        let Some(p) = PRESETS.get(preset) else { return };
+        let cwd = self.tree.root.clone();
+        let (name, initial, notice) = if install {
+            if p.install.is_empty() {
+                return;
+            }
+            (
+                format!("instalar {}", p.command),
+                Some(p.install),
+                format!("instalando {} en tu terminal — al terminar, F7 abre otro chat", p.name),
+            )
+        } else {
+            let name = if p.command.is_empty() {
+                "shell".into()
+            } else {
+                p.command.into()
+            };
+            let initial = if p.command.is_empty() { None } else { Some(p.command) };
+            (name, initial, String::new())
+        };
+        match self.agents.spawn(&cwd, Some(&name), initial) {
             Ok(()) => {
+                self.show_agent_pty = true;
                 self.shown[Panel::Agents as usize] = true;
                 self.active_panel = Panel::Agents;
+                if !notice.is_empty() {
+                    self.notice = notice;
+                }
             }
             Err(e) => self.notice = format!("no se pudo lanzar el agente: {e}"),
         }
     }
 
+    /// Indexa el proyecto en segundo plano (vectores en SQLite + `.zk/INDEX.md`).
+    pub fn start_index(&mut self) {
+        let Some(store) = self.store.clone() else { return };
+        let root = self.tree.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.kb_rx = Some(rx);
+        std::thread::spawn(move || {
+            let msg = match crate::knowledge::refresh(&store, &root) {
+                Ok(n) => format!("mapa del proyecto listo: {n} fragmentos (.zk/INDEX.md)"),
+                Err(e) => format!("no se pudo crear el mapa del proyecto: {e}"),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    pub fn take_kb_note(&mut self) -> Option<String> {
+        self.kb_rx.as_ref().and_then(|rx| rx.try_recv().ok())
+    }
+
     fn open_launcher(&mut self) {
         self.shown[Panel::Agents as usize] = true;
         self.active_panel = Panel::Agents;
-        self.launcher = Some(0);
+        self.leader = false;
+        self.installer = None;
+        let n = PRESETS.len().max(1);
+        self.agent_pick = self.agent_pick.min(n - 1);
+        self.launcher = Some(self.agent_pick);
+    }
+
+    /// F8 / F9: el chat siguiente o anterior. En la terminal, cambia de pestaña.
+    fn cycle_chats(&mut self, delta: isize) {
+        let on_agents = self.active_panel == Panel::Agents
+            || (!self.active_panel.is_pty() && self.is_shown(Panel::Agents));
+        if on_agents && !self.show_agent_pty {
+            if self.chats.is_empty() {
+                self.open_launcher();
+                return;
+            }
+            let cur = self.open_chat.and_then(|id| self.chats.iter().position(|c| c.id == id));
+            let n = self.chats.len() as isize;
+            let idx = match cur {
+                Some(i) => (i as isize + delta).rem_euclid(n) as usize,
+                None => {
+                    if delta < 0 {
+                        self.chats.len() - 1
+                    } else {
+                        0
+                    }
+                }
+            };
+            let id = self.chats[idx].id;
+            self.enter_chat(id);
+            return;
+        }
+        let p = if self.active_panel.is_pty() {
+            self.active_panel
+        } else if self.is_shown(Panel::Agents) {
+            Panel::Agents
+        } else {
+            Panel::Terminal
+        };
+        if self.pty(p).sessions.is_empty() {
+            if p == Panel::Agents {
+                self.open_launcher();
+            } else {
+                self.spawn_shell();
+            }
+            return;
+        }
+        self.pty_mut(p).cycle(delta);
+        self.focus(p);
+    }
+
+    pub fn clear_zones(&mut self) {
+        self.zones.clear();
+    }
+
+    pub fn add_zone(&mut self, x: u16, y: u16, w: u16, h: u16, kind: ZoneKind) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.zones.push(Zone { x, y, w, h, kind });
+    }
+
+    /// Rueda del ratón: desplaza el chat o la terminal que está bajo el puntero.
+    pub fn on_wheel(&mut self, x: u16, y: u16, delta: i16) {
+        if let Some(r) = self.review.as_mut() {
+            r.scroll = (r.scroll as isize - delta as isize).max(0) as usize;
+            return;
+        }
+        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() {
+            return;
+        }
+        let panel = self
+            .zones
+            .iter()
+            .rev()
+            .filter(|z| matches!(z.kind, ZoneKind::Panel(_)))
+            .find(|z| x >= z.x && y >= z.y && x < z.x.saturating_add(z.w) && y < z.y.saturating_add(z.h))
+            .map(|z| match z.kind {
+                ZoneKind::Panel(p) => p,
+                _ => unreachable!(),
+            });
+        let Some(panel) = panel else { return };
+        if panel == Panel::Agents && self.open_chat.is_some() && !self.show_agent_pty {
+            self.scroll_chat(delta);
+        } else if panel.is_pty() {
+            if let Some(s) = self.pty_mut(panel).active_mut() {
+                s.scroll_by(delta as isize);
+            }
+        }
+    }
+
+    /// Positivo sube (mensajes anteriores), negativo baja.
+    fn scroll_chat(&mut self, delta: i16) {
+        self.chat_scroll = if delta >= 0 {
+            self.chat_scroll.saturating_add(delta as u16)
+        } else {
+            self.chat_scroll.saturating_sub(delta.unsigned_abs())
+        };
+    }
+
+    /// Clic izquierdo: enfoca el panel, cambia de chat o abre el menú de nuevo chat.
+    pub fn on_click(&mut self, x: u16, y: u16) {
+        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() {
+            return;
+        }
+        if self.editor_click(x, y, false) {
+            return;
+        }
+        let kind = self
+            .zones
+            .iter()
+            .rev()
+            .find(|z| x >= z.x && y >= z.y && x < z.x.saturating_add(z.w) && y < z.y.saturating_add(z.h))
+            .map(|z| z.kind);
+        let Some(kind) = kind else { return };
+        match kind {
+            ZoneKind::Panel(p) => self.focus(p),
+            ZoneKind::Tab { panel, index } => {
+                if panel == Panel::Agents && !self.show_agent_pty {
+                    if let Some(c) = self.chats.get(index) {
+                        let id = c.id;
+                        self.enter_chat(id);
+                    }
+                } else {
+                    self.focus(panel);
+                    if index < self.pty(panel).sessions.len() {
+                        self.pty_mut(panel).active = index;
+                    }
+                }
+            }
+            ZoneKind::NewAgent => self.open_launcher(),
+            ZoneKind::NewTerm => self.spawn_shell(),
+            ZoneKind::OpenChat(id) => self.enter_chat(id),
+            ZoneKind::PickPreset(i) => self.spawn_agent(i),
+        }
     }
 
     fn close_tab(&mut self, p: Panel) {
+        if p == Panel::Agents && !self.show_agent_pty {
+            let id = self.open_chat.or_else(|| {
+                self.chats.get(self.agent_pick).map(|c| c.id)
+            });
+            if let Some(id) = id {
+                self.close_chat(id);
+            }
+            return;
+        }
         self.pty_mut(p).close_active();
+        if p == Panel::Agents && self.agents.sessions.is_empty() {
+            self.show_agent_pty = false;
+        }
         if self.pty(p).sessions.is_empty() && self.active_panel == p {
             // Sin sesiones: vuelve a un panel con contenido útil.
             let target = if self.is_shown(Panel::Editor) {
@@ -525,9 +1150,33 @@ impl App {
         }
     }
 
+    fn close_chat(&mut self, id: i64) {
+        self.stash_draft();
+        self.chats.retain(|c| c.id != id);
+        if self.open_chat == Some(id) {
+            self.open_chat = None;
+            self.composer.clear();
+            self.draft_saved.clear();
+        }
+        if self.chat_job.as_ref().is_some_and(|j| j.chat_id == id) {
+            if let Some(job) = &self.chat_job {
+                job.cancel();
+            }
+            self.chat_job = None;
+        }
+        if let Some(st) = &self.store {
+            st.chat_close(id);
+            st.flush();
+        }
+    }
+
     pub fn on_paste(&mut self, text: &str) {
         match self.active_panel {
             Panel::Editor => self.editor.paste(text),
+            Panel::Agents if self.open_chat.is_some() && !self.show_agent_pty => {
+                self.composer.push_str(text);
+                self.touch_composer();
+            }
             Panel::Agents | Panel::Terminal => {
                 let p = self.active_panel;
                 if let Some(s) = self.pty_mut(p).active_mut() {
@@ -540,8 +1189,13 @@ impl App {
 
     // ------------------------------------------------------------- teclado
 
+    /// Terminales, agentes y turnos de chat en marcha en este repo.
+    pub fn sessions_alive(&self) -> usize {
+        self.terms.alive() + self.agents.alive() + usize::from(self.chat_job.is_some())
+    }
+
     fn request_quit(&mut self) {
-        let alive = self.terms.alive() + self.agents.alive();
+        let alive = self.sessions_alive() + self.others_alive;
         let dirty = self.editor.dirty;
         if (dirty || alive > 0) && !self.quit_armed {
             self.quit_armed = true;
@@ -565,8 +1219,9 @@ impl App {
         let is_quit = ctrl
             && match key.code {
                 KeyCode::Char('q') => true,
-                // Ctrl+C debe llegar al proceso (para parar `npm run dev`).
-                KeyCode::Char('c') => !in_pty,
+                // Ctrl+C debe llegar al proceso (para parar `npm run dev`) y,
+                // en el editor, copia (como en VS Code).
+                KeyCode::Char('c') => !in_pty && !(self.active_panel == Panel::Editor && self.editor.mode == Mode::Edit),
                 _ => false,
             };
         if !is_quit {
@@ -588,6 +1243,31 @@ impl App {
 
         if is_quit {
             self.request_quit();
+            return;
+        }
+
+        if self.review.is_some() {
+            self.review_key(key);
+            return;
+        }
+
+        if self.picker.is_some() {
+            self.picker_key(key);
+            return;
+        }
+
+        if self.find.is_some() && !key.modifiers.contains(KeyModifiers::ALT) {
+            self.find_key(key);
+            return;
+        }
+
+        if self.settings.is_some() {
+            self.settings_key(key);
+            return;
+        }
+
+        if self.installer.is_some() {
+            self.installer_key(key);
             return;
         }
 
@@ -628,10 +1308,32 @@ impl App {
             KeyCode::F(3) => return self.toggle_panel(Panel::Editor),
             KeyCode::F(4) => return self.toggle_panel(Panel::Files),
             KeyCode::F(5) => return self.toggle_panel(Panel::Terminal),
+            KeyCode::F(6) => return self.open_settings(),
+            KeyCode::F(7) => return self.open_launcher(),
+            KeyCode::F(8) => return self.cycle_chats(1),
+            KeyCode::F(9) => return self.cycle_chats(-1),
             _ => {}
         }
 
-        // Agentes y terminal reciben todo el teclado (salvo lo anterior).
+        // Ctrl+P abre archivos desde cualquier lugar salvo una terminal (allí es del shell).
+        let in_shell = self.active_panel == Panel::Terminal
+            || (self.active_panel == Panel::Agents && self.show_agent_pty);
+        if ctrl && key.code == KeyCode::Char('p') && !in_shell {
+            self.open_file_picker();
+            return;
+        }
+
+        // El panel de agentes es el chat propio, salvo cuando se está instalando un CLI.
+        if self.active_panel == Panel::Agents && !self.show_agent_pty {
+            if self.open_chat.is_some() {
+                self.chat_key(key);
+            } else {
+                self.chat_list_key(key);
+            }
+            return;
+        }
+
+        // La terminal recibe todo el teclado (salvo lo anterior).
         if self.active_panel.is_pty() {
             self.pty_key(self.active_panel, key);
             return;
@@ -639,6 +1341,14 @@ impl App {
 
         if ctrl && key.code == KeyCode::Char('s') {
             self.editor.save();
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('p') {
+            self.open_file_picker();
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('f') && self.active_panel == Panel::Editor {
+            self.open_find();
             return;
         }
 
@@ -655,6 +1365,7 @@ impl App {
                     self.show_help = true;
                     return;
                 }
+                KeyCode::Char(',') => return self.open_settings(),
                 KeyCode::Char('q') if self.active_panel != Panel::Editor => {
                     return self.request_quit();
                 }
@@ -663,7 +1374,12 @@ impl App {
         }
 
         match self.active_panel {
-            Panel::Editor => self.editor.on_key(key),
+            Panel::Editor => {
+                self.editor.on_key(key);
+                if let Some(text) = self.editor.clipboard_out.take() {
+                    crate::clipboard::copy(&text);
+                }
+            }
             Panel::Files => self.files_key(key),
             Panel::Agents | Panel::Terminal => {}
         }
@@ -672,9 +1388,17 @@ impl App {
     fn launcher_key(&mut self, key: KeyEvent, sel: usize) {
         let n = PRESETS.len();
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.launcher = None,
-            KeyCode::Up | KeyCode::Char('k') => self.launcher = Some((sel + n - 1) % n),
-            KeyCode::Down | KeyCode::Char('j') => self.launcher = Some((sel + 1) % n),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(7) => self.launcher = None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                let i = (sel + n - 1) % n;
+                self.launcher = Some(i);
+                self.agent_pick = i;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let i = (sel + 1) % n;
+                self.launcher = Some(i);
+                self.agent_pick = i;
+            }
             KeyCode::Enter => {
                 self.launcher = None;
                 self.spawn_agent(sel);
@@ -690,7 +1414,235 @@ impl App {
         }
     }
 
+    fn installer_key(&mut self, key: KeyEvent) {
+        let Some(sel) = self.installer else { return };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.installer = None,
+            KeyCode::Char('s') => {
+                self.installer = None;
+                let cwd = self.tree.root.clone();
+                match self.agents.spawn(&cwd, Some("shell"), None) {
+                    Ok(()) => {
+                        self.show_agent_pty = true;
+                        self.focus(Panel::Agents);
+                    }
+                    Err(e) => self.notice = format!("no se pudo abrir el shell: {e}"),
+                }
+            }
+            KeyCode::Enter => {
+                self.installer = None;
+                self.launch_preset(sel, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.show_help = false;
+        self.launcher = None;
+        self.installer = None;
+        self.leader = false;
+        self.settings = Some(Theme::index_of(self.theme.id));
+    }
+
+    /// Tema que se dibuja: el de la lista si la configuración está abierta (vista previa).
+    pub fn appearance(&self) -> &'static Theme {
+        match self.settings {
+            Some(i) => &THEMES[i.min(THEMES.len() - 1)],
+            None => self.theme,
+        }
+    }
+
+    fn settings_key(&mut self, key: KeyEvent) {
+        let n = THEMES.len();
+        let sel = self.settings.unwrap_or(0).min(n - 1);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.settings = None,
+            KeyCode::Up | KeyCode::Char('k') => self.settings = Some((sel + n - 1) % n),
+            KeyCode::Down | KeyCode::Char('j') => self.settings = Some((sel + 1) % n),
+            KeyCode::Enter | KeyCode::F(6) => {
+                self.theme = &THEMES[sel];
+                self.settings = None;
+                self.notice = format!("tema «{}»", self.theme.name);
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let i = c as usize - '1' as usize;
+                if i < n {
+                    self.theme = &THEMES[i];
+                    self.settings = None;
+                    self.notice = format!("tema «{}»", self.theme.name);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Atajos Alt+tecla. Devuelve true si la tecla se consumió.
+    fn open_file_picker(&mut self) {
+        let files = crate::finder::list_files(&self.tree.root);
+        if files.is_empty() {
+            self.notice = "No hay archivos en esta carpeta".into();
+            return;
+        }
+        let mut pinned = self.recent_files.clone();
+        if let Some(cur) = self.editor.path.as_ref().and_then(|p| p.strip_prefix(&self.tree.root).ok()) {
+            // El archivo abierto va al final: Ctrl+P + Enter salta al anterior.
+            let cur = cur.to_string_lossy().replace('\\', "/");
+            pinned.retain(|p| *p != cur);
+        }
+        self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Files, files, pinned));
+    }
+
+    fn open_repo_picker(&mut self) {
+        let mut items: Vec<String> = self.open_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        for r in crate::persist::recent_workspaces(&crate::persist::default_db_path(), 60) {
+            if !items.contains(&r) {
+                items.push(r);
+            }
+        }
+        let here = self.tree.root.to_string_lossy().into_owned();
+        if !items.contains(&here) {
+            items.insert(0, here.clone());
+        }
+        // Primero los otros repos abiertos, luego los recientes; el actual al final.
+        let mut pinned: Vec<String> = self
+            .open_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|p| *p != here)
+            .collect();
+        let rest: Vec<String> = items.iter().filter(|i| **i != here && !pinned.contains(i)).cloned().collect();
+        pinned.extend(rest);
+        pinned.push(here);
+        self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Repos, items, pinned));
+    }
+
+    /// Ruta escrita a mano en Alt+O (empieza por / o ~) que existe como carpeta.
+    fn typed_dir(query: &str) -> Option<PathBuf> {
+        let q = query.trim();
+        let p = if let Some(rest) = q.strip_prefix('~') {
+            PathBuf::from(std::env::var_os("HOME")?).join(rest.trim_start_matches('/'))
+        } else if q.starts_with('/') {
+            PathBuf::from(q)
+        } else {
+            return None;
+        };
+        p.is_dir().then(|| std::fs::canonicalize(&p).unwrap_or(p))
+    }
+
+    fn picker_key(&mut self, key: KeyEvent) {
+        let Some(p) = self.picker.as_mut() else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Up => p.move_sel(-1),
+            KeyCode::Down | KeyCode::Tab => p.move_sel(1),
+            KeyCode::Char('p') | KeyCode::Char('k') if ctrl => p.move_sel(-1),
+            KeyCode::Char('n') | KeyCode::Char('j') if ctrl => p.move_sel(1),
+            KeyCode::Backspace => p.backspace(),
+            KeyCode::Char(c) if !ctrl => p.type_char(c),
+            KeyCode::Enter => {
+                let kind = p.kind;
+                let query = p.query.clone();
+                let chosen = p.selected().map(str::to_owned);
+                self.picker = None;
+                match kind {
+                    crate::finder::PickKind::Files => {
+                        let Some(rel) = chosen else { return };
+                        let (_, line) = crate::finder::split_line(&query);
+                        self.open_file(self.tree.root.join(&rel));
+                        if let Some(n) = line {
+                            if self.editor.path.as_ref() == Some(&self.tree.root.join(&rel)) {
+                                self.editor.set_cursor(n - 1, 0);
+                            }
+                        }
+                    }
+                    crate::finder::PickKind::Repos => {
+                        let target = Self::typed_dir(&query).or_else(|| chosen.map(PathBuf::from));
+                        match target {
+                            Some(t) if t == self.tree.root => self.notice = "Ya estás en ese repo".into(),
+                            Some(t) => self.switch_to = Some(t),
+                            None => self.notice = "Escribe una ruta (/… o ~/…) o elige un repo de la lista".into(),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_vim(&mut self) {
+        self.vim = !self.vim;
+        crate::persist::set_pref("vim", if self.vim { "1" } else { "0" });
+        self.editor.set_vim(self.vim);
+        self.notice = if self.vim {
+            "Editor estilo Vim (i para escribir, Esc para NORMAL) · Alt+V vuelve al estilo VS Code".into()
+        } else {
+            "Editor estilo VS Code: escribe directo · Alt+V para estilo Vim".into()
+        };
+    }
+
+    fn open_find(&mut self) {
+        let seed = self
+            .editor
+            .selected_text()
+            .filter(|t| !t.contains('\n'))
+            .unwrap_or_default();
+        self.find = Some(seed);
+        self.focus(Panel::Editor);
+    }
+
+    fn find_key(&mut self, key: KeyEvent) {
+        let Some(q) = self.find.as_mut() else { return };
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc => self.find = None,
+            KeyCode::Enter | KeyCode::Down => {
+                let q = q.clone();
+                self.editor.find(&q, shift);
+            }
+            KeyCode::Up => {
+                let q = q.clone();
+                self.editor.find(&q, true);
+            }
+            KeyCode::Backspace => {
+                q.pop();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                q.push(c);
+                // Búsqueda mientras escribes, desde el inicio de la selección actual.
+                let q = q.clone();
+                if let Some(((y, x), _)) = self.editor.selection() {
+                    self.editor.select((y, x), (y, x));
+                }
+                self.editor.find(&q, false);
+            }
+            _ => {}
+        }
+    }
+
+    /// Clic o arrastre dentro del texto del editor: mueve el cursor / selecciona.
+    fn editor_click(&mut self, x: u16, y: u16, drag: bool) -> bool {
+        let (ex, ey, ew, eh) = self.editor_text;
+        if ew == 0 || x < ex || y < ey || x >= ex + ew || y >= ey + eh {
+            return false;
+        }
+        if self.active_panel != Panel::Editor {
+            self.focus(Panel::Editor);
+        }
+        let row = self.editor.scroll_y + (y - ey) as usize;
+        let col = self.editor.scroll_x + (x - ex) as usize;
+        self.editor.click(row, col, drag);
+        true
+    }
+
+    /// Arrastre con el botón izquierdo (selección en el editor).
+    pub fn on_drag(&mut self, x: u16, y: u16) {
+        if self.review.is_none() && self.active_panel == Panel::Editor {
+            self.editor_click(x, y, true);
+        }
+    }
+
     fn alt_command(&mut self, code: KeyCode) -> bool {
         match code {
             KeyCode::Char('h') | KeyCode::Left => self.nav(Dir::Left),
@@ -704,6 +1656,8 @@ impl App {
             KeyCode::Char('n') => self.cycle_tab(1),
             KeyCode::Char('p') => self.cycle_tab(-1),
             KeyCode::Char('z') => self.toggle_zoom(),
+            KeyCode::Char('v') => self.toggle_vim(),
+            KeyCode::Char('o') => self.open_repo_picker(),
             _ => return false,
         }
         true
@@ -740,6 +1694,7 @@ impl App {
             KeyCode::Char('p') | KeyCode::Char('[') => self.cycle_tab(-1),
             KeyCode::Char('x') => self.close_tab(target),
             KeyCode::Char('z') => self.toggle_zoom(),
+            KeyCode::Char(',') => self.open_settings(),
             KeyCode::PageUp | KeyCode::PageDown => {
                 let step = (self.pty(target).size.0 / 2).max(1) as isize;
                 let delta = if key.code == KeyCode::PageUp { step } else { -step };
@@ -760,13 +1715,114 @@ impl App {
         }
     }
 
+    fn chat_list_key(&mut self, key: KeyEvent) {
+        let n = (self.chats.len() + PRESETS.len()).max(1);
+        self.agent_pick = self.agent_pick.min(n - 1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.agent_pick = (self.agent_pick + n - 1) % n;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.agent_pick = (self.agent_pick + 1) % n;
+            }
+            KeyCode::Enter => self.activate_row(self.agent_pick),
+            KeyCode::Char(c @ '1'..='9') => {
+                let i = c as usize - '1' as usize;
+                if i < PRESETS.len() {
+                    self.agent_pick = self.chats.len() + i;
+                    self.spawn_agent(i);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_row(&mut self, i: usize) {
+        if i < self.chats.len() {
+            let id = self.chats[i].id;
+            self.enter_chat(id);
+        } else {
+            let preset = i - self.chats.len();
+            if preset < PRESETS.len() {
+                self.spawn_agent(preset);
+            }
+        }
+    }
+
+    fn chat_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('o') {
+            let agent = self.chats.iter().find(|c| Some(c.id) == self.open_chat)
+                .and_then(|c| PRESETS.iter().find(|p| !p.command.is_empty() && p.command == c.agent));
+            if let Some(preset) = agent {
+                match self.terms.spawn(&self.tree.root, Some(preset.name), Some(preset.command)) {
+                    Ok(()) => {
+                        self.shown[Panel::Terminal as usize] = true;
+                        self.active_panel = Panel::Terminal;
+                        self.notice = "Terminal del agente · completa el acceso y vuelve al chat con Alt+1".into();
+                    }
+                    Err(e) => self.notice = format!("No se pudo abrir el agente: {e}"),
+                }
+            }
+            return;
+        }
+        if ctrl && key.code == KeyCode::Char('d') {
+            self.open_review();
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('c')) {
+            if let Some(job) = &self.chat_job {
+                if self.open_chat == Some(job.chat_id) {
+                    job.cancel();
+                    self.notice = "cancelando…".into();
+                }
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.stash_draft();
+                self.open_chat = None;
+            }
+            KeyCode::Enter => self.send_chat(),
+            KeyCode::Backspace => {
+                self.composer.pop();
+                self.touch_composer();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.composer.push(c);
+                self.touch_composer();
+            }
+            KeyCode::Up => self.scroll_chat(1),
+            KeyCode::Down => self.scroll_chat(-1),
+            KeyCode::PageUp => self.scroll_chat(8),
+            KeyCode::PageDown => self.scroll_chat(-8),
+            // Inicio: primer mensaje (se ajusta al dibujar). Fin: lo último.
+            KeyCode::Home => self.chat_scroll = u16::MAX,
+            KeyCode::End => self.chat_scroll = 0,
+            _ => {}
+        }
+    }
+
     fn pty_key(&mut self, panel: Panel, key: KeyEvent) {
         let Some(s) = self.pty_mut(panel).active_mut() else {
             // Panel vacío: el menú se muestra dentro del panel.
             match (panel, key.code) {
-                (Panel::Agents, KeyCode::Enter) => self.launcher = Some(0),
+                (Panel::Agents, KeyCode::Up | KeyCode::Char('k')) => {
+                    let n = PRESETS.len().max(1);
+                    self.agent_pick = (self.agent_pick + n - 1) % n;
+                }
+                (Panel::Agents, KeyCode::Down | KeyCode::Char('j')) => {
+                    let n = PRESETS.len().max(1);
+                    self.agent_pick = (self.agent_pick + 1) % n;
+                }
+                (Panel::Agents, KeyCode::Enter) => self.spawn_agent(self.agent_pick),
                 (Panel::Agents, KeyCode::Char(c @ '1'..='9')) => {
-                    self.spawn_agent(c as usize - '1' as usize)
+                    let i = c as usize - '1' as usize;
+                    if i < PRESETS.len() {
+                        self.agent_pick = i;
+                        self.spawn_agent(i);
+                    }
                 }
                 (Panel::Terminal, KeyCode::Enter) => self.spawn_shell(),
                 _ => {}
@@ -810,19 +1866,40 @@ impl App {
     }
 
     fn open_file(&mut self, path: PathBuf) {
-        if self.editor.dirty {
+        if self.editor.path.as_ref() == Some(&path) {
+            self.focus(Panel::Editor);
+            return;
+        }
+        // Con base de datos, los cambios sin guardar quedan como borrador y vuelven al reabrir.
+        if self.editor.dirty && self.store.is_none() {
             self.editor.message =
                 "hay cambios sin guardar: guarda (Ctrl+S) antes de abrir otro archivo".into();
             return;
         }
+        let left_dirty = self.editor.dirty.then(|| self.editor.title());
+        if let Some(rel) = path.strip_prefix(&self.tree.root).ok().map(|r| r.to_string_lossy().replace('\\', "/")) {
+            self.recent_files.retain(|r| *r != rel);
+            self.recent_files.insert(0, rel);
+            self.recent_files.truncate(30);
+        }
+        if let Some(prev) = self.editor.path.as_ref().and_then(|p| p.strip_prefix(&self.tree.root).ok()) {
+            let prev = prev.to_string_lossy().replace('\\', "/");
+            if !self.recent_files.contains(&prev) {
+                self.recent_files.insert(1.min(self.recent_files.len()), prev);
+            }
+        }
         self.persist_tick(true); // confirma el borrador/estado del archivo actual
         match Editor::open(&path) {
-            Ok(e) => {
+            Ok(mut e) => {
+                e.set_vim(self.vim);
                 self.editor = e;
                 self.restore_draft();
                 self.pt.seen_sig = (self.editor.revision, self.editor.dirty);
                 self.pt.saved_sig = self.pt.seen_sig;
                 self.focus(Panel::Editor);
+                if let Some(name) = left_dirty {
+                    self.notice = format!("{name} quedó con cambios sin guardar (se conservan al volver)");
+                }
             }
             Err(e) => self.editor.message = format!("no se pudo abrir: {e}"),
         }
@@ -903,6 +1980,85 @@ mod tests {
         let app = App::new(dir.clone(), Some(file), Some(store), true);
         assert!(!app.editor.dirty);
         assert!(!app.editor.text().contains('Q'));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn chosen_theme_survives_restart_and_preview_does_not() {
+        let dir = tmp("theme");
+        let db = dir.join("zk.db");
+        {
+            let store = Store::open_at(&db, &dir).unwrap();
+            let mut app = App::new(dir.clone(), None, Some(store), false);
+            assert_eq!(app.theme.id, "negro");
+
+            app.on_key(key(KeyCode::F(6)));
+            assert_eq!(app.settings, Some(0));
+            app.on_key(key(KeyCode::Down));
+            assert_eq!(app.appearance().id, "monocromo");
+            assert_eq!(app.theme.id, "negro", "la vista previa no se confirma");
+            app.on_key(key(KeyCode::Esc));
+            assert!(app.settings.is_none());
+            assert_eq!(app.theme.id, "negro");
+
+            app.on_key(key(KeyCode::F(6)));
+            app.on_key(key(KeyCode::Char('4'))); // Ámbar
+            assert_eq!(app.theme.id, "ambar");
+            assert!(app.settings.is_none());
+            app.persist_tick(true);
+            app.store.clone().unwrap().flush();
+        }
+        let store = Store::open_at(&db, &dir).unwrap();
+        let app = App::new(dir.clone(), None, Some(store), true);
+        assert_eq!(app.theme.id, "ambar");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn chat_comes_back_with_its_draft() {
+        let dir = tmp("chatback");
+        let db = dir.join("zk.db");
+        {
+            let store = Store::open_at(&db, &dir).unwrap();
+            store.upsert_chat(42, "codex", "revisar búsqueda", None, "sin enviar");
+            store.chat_message(42, "user", "el search falla");
+            store.chat_message(42, "assistant", "uso el tsv");
+            store.set_state("chat", "42");
+            store.flush();
+        }
+        let store = Store::open_at(&db, &dir).unwrap();
+        let app = App::new(dir.clone(), None, Some(store), true);
+        assert_eq!(app.chats.len(), 1);
+        assert_eq!(app.chats[0].messages.len(), 2);
+        assert_eq!(app.chats[0].messages[1].body, "uso el tsv");
+        assert_eq!(app.open_chat, Some(42));
+        assert_eq!(app.composer, "sin enviar");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f7_opens_the_chat_menu_and_arrows_move_it() {
+        let dir = tmp("chats");
+        let mut app = App::new(dir.clone(), None, None, false);
+        app.on_key(key(KeyCode::F(7)));
+        assert_eq!(app.launcher, Some(0));
+        assert_eq!(app.active_panel, Panel::Agents);
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.launcher, Some(1));
+        app.on_key(key(KeyCode::F(7)));
+        assert!(app.launcher.is_none());
+
+        app.agent_pick = 0;
+        app.focus(Panel::Agents);
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.agent_pick, 2);
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.agent_pick, 1);
+
+        app.add_zone(4, 3, 8, 1, ZoneKind::NewAgent);
+        app.on_click(5, 3);
+        assert!(app.launcher.is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

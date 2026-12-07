@@ -1,0 +1,361 @@
+use super::*;
+use serde_json::json;
+use std::time::Duration;
+
+#[test]
+fn keeps_session_and_mcp_commands_intact() {
+    let history = vec![("user".into(), "Primera pregunta".into())];
+    assert!(compose_prompt(&history, "Segunda", false).contains("Primera pregunta"));
+    assert_eq!(compose_prompt(&history, "Segunda", true), "Segunda");
+    let cmd = "/mcp authorize stvn-docs";
+    assert_eq!(compose_prompt(&history, cmd, false), cmd);
+}
+
+#[test]
+fn acp_login_offers_advertised_methods_and_retries_session() {
+    let (tx, rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Junie, Path::new("/tmp"), "hola", None, &tx);
+    let setup = e.receive(&json!({"id":1,"result":{"authMethods":[{"id":"jetbrains-account","name":"Junie Account"}]}})).unwrap();
+    let pending = e
+        .receive(&json!({"id":2,"error":{"code":-32000,"message":"Authentication required"}}))
+        .unwrap();
+    assert!(pending.is_empty());
+    let Event::Question(q) = rx.try_recv().unwrap() else {
+        panic!("missing login choice")
+    };
+    assert_eq!(
+        q.choices[0].response["params"]["methodId"],
+        "jetbrains-account"
+    );
+    assert!(q.choices[1].response.is_null());
+    assert_eq!(e.receive(&json!({"id":4,"result":{}})).unwrap(), setup);
+}
+
+#[test]
+fn pending_oauth_notice_persists_without_a_private_url() {
+    let (tx, rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Junie, Path::new("/tmp"), "", None, &tx);
+    e.auth_notice(
+        "MCP server 'stvn-work' requires authorization https://example.org/?code=private",
+    );
+    e.auth_notice("stvn-work requires authorization");
+    assert_eq!(e.auth.len(), 1);
+    assert!(
+        matches!(rx.try_recv(),Ok(Event::Access(s)) if s.contains("Ctrl+O") && s.contains("stvn-work") && !s.contains("private"))
+    );
+    assert!(rx.try_recv().is_err());
+    for (url, allow) in [
+        ("https://example.org/authorize", true),
+        ("file:///private", false),
+    ] {
+        e.receive(&json!({"id":7,"method":"elicitation/create","params":{"mode":"url","url":url,"message":"Autorizar MCP"}})).unwrap();
+        let Event::Question(q) = rx.try_recv().unwrap() else {
+            panic!("missing consent")
+        };
+        assert_eq!(q.choices.iter().any(|c| c.open_url.is_some()), allow);
+        assert_eq!(
+            q.choices.last().unwrap().response["result"]["action"],
+            "decline"
+        );
+    }
+}
+
+#[test]
+fn codex_stream_and_final_snapshot_are_not_duplicated() {
+    let (tx, rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Codex, Path::new("/tmp"), "hola", None, &tx);
+    e.receive(&json!({"id":2,"result":{"thread":{"id":"thread-1"}}}))
+        .unwrap();
+    for text in ["Te", " leo"] {
+        e.receive(
+            &json!({"method":"item/agentMessage/delta","params":{"itemId":"msg","delta":text}}),
+        )
+        .unwrap();
+        assert!(matches!(rx.try_recv(),Ok(Event::Delta(s)) if s == text));
+    }
+    e.receive(&json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg","text":"Te leo"}}})).unwrap();
+    e.receive(&json!({"id":12,"method":"item/commandExecution/requestApproval","params":{"cwd":"/tmp","command":"cargo check"}})).unwrap();
+    let Event::Question(q) = rx.try_recv().unwrap() else {
+        panic!("missing command")
+    };
+    assert!(q.title.contains("cargo check"));
+    assert_eq!(
+        q.choices.last().unwrap().response["result"]["decision"],
+        "decline"
+    );
+    e.receive(&json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}}))
+        .unwrap();
+    assert!(e.finished);
+    assert_eq!(e.text, "Te leo");
+}
+
+#[test]
+fn claude_partial_control_and_final_result() {
+    let (tx, rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Claude, Path::new("/tmp"), "", None, &tx);
+    e.receive(&json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hola"}}})).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::Delta(s)) if s=="Hola"));
+    e.receive(&json!({"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo check"}}})).unwrap();
+    let Event::Question(q) = rx.try_recv().unwrap() else {
+        panic!("missing permission")
+    };
+    assert_eq!(q.choices[1].response["response"]["request_id"], "r");
+    assert_eq!(
+        q.choices[1].response["response"]["response"]["behavior"],
+        "deny"
+    );
+    e.receive(&json!({"type":"assistant","message":{"content":[{"type":"text","text":"Hola"}]}}))
+        .unwrap();
+    e.receive(&json!({"type":"result","result":"Hola","is_error":false}))
+        .unwrap();
+    assert_eq!(e.text, "Hola");
+    assert!(e.finished);
+}
+
+// A real child blocks on its stdin until the chat replies. Waiting for process
+// exit before rendering would deadlock this test on the very first chunk.
+#[cfg(unix)]
+fn blocked_agent() -> (Sender<Wire>, Receiver<Event>) {
+    let script = r#"
+        read -r init || exit 1
+        echo '{"id":1,"result":{}}'
+        read -r session || exit 1
+        echo '{"id":2,"result":{"sessionId":"s"}}'
+        read -r prompt || exit 1
+        echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"¡Hola "}}}}'
+        echo '{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","content":[{"type":"content","content":{"type":"text","text":"Compilando"}}]}}}'
+        echo '{"id":42,"method":"session/request_permission","params":{"toolCall":{"title":"cargo check"},"options":[{"name":"Permitir una vez","optionId":"permit-1"}]}}'
+        read -r reply || exit 1
+        case "$reply" in *permit-1*) ;; *) exit 2 ;; esac
+        echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"mundo!"}}}}'
+        echo '{"id":3,"result":{"stopReason":"end_turn"}}'
+    "#;
+    let (tx, rx) = mpsc::channel();
+    let (input, wire) = mpsc::channel();
+    let reader = input.clone();
+    thread::spawn(move || {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        let result = execute(
+            cmd,
+            Mode::Junie,
+            Path::new("/tmp"),
+            "hola",
+            None,
+            &tx,
+            reader,
+            wire,
+        );
+        let _ = tx.send(Event::Done(result));
+    });
+    (input, rx)
+}
+
+#[cfg(unix)]
+#[test]
+fn subprocess_streams_then_waits_for_explicit_consent() {
+    let (input, rx) = blocked_agent();
+    let next = || rx.recv_timeout(Duration::from_secs(4)).unwrap();
+    assert!(matches!(next(),Event::Delta(s) if s=="¡Hola "));
+    assert!(matches!(next(),Event::Status(s) if s=="Compilando"));
+    let Event::Question(q) = next() else {
+        panic!("missing permission")
+    };
+    assert_eq!(q.id, 42);
+    assert!(rx.try_recv().is_err());
+    input
+        .send(Wire::Reply(q.choices[0].response.clone()))
+        .unwrap();
+    assert!(matches!(next(),Event::Delta(s) if s=="mundo!"));
+    let Event::Done(r) = next() else {
+        panic!("missing completion")
+    };
+    assert!(!r.failed, "{}", r.text);
+    assert_eq!(r.session.as_deref(), Some("s"));
+    assert_eq!(r.text, "¡Hola mundo!");
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_while_subprocess_waits_preserves_partial_text() {
+    let (input, rx) = blocked_agent();
+    while !matches!(
+        rx.recv_timeout(Duration::from_secs(4)).unwrap(),
+        Event::Question(_)
+    ) {}
+    input.send(Wire::Cancel).unwrap();
+    let Event::Done(r) = rx.recv_timeout(Duration::from_secs(4)).unwrap() else {
+        panic!("expected cancelled result")
+    };
+    assert!(r.failed && r.text.contains("¡Hola ") && r.text.contains("cancelado"));
+}
+
+#[test]
+fn visible_chat_displays_live_text_and_requires_a_numbered_reply() {
+    use crate::{
+        app::{App, Panel},
+        persist::StoredChat,
+    };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut app = App::new(std::env::temp_dir(), None, None, false);
+    app.focus(Panel::Agents);
+    app.zoom = true;
+    app.open_chat = Some(3);
+    app.chats.push(StoredChat {
+        id: 3,
+        agent: "junie".into(),
+        title: "Prueba".into(),
+        cli_session: None,
+        draft: String::new(),
+        messages: vec![],
+    });
+    let (events, rx) = mpsc::channel();
+    let (tx, wire) = mpsc::channel();
+    app.chat_job = Some(Running {
+        chat_id: 3,
+        text: String::new(),
+        status: String::new(),
+        access: vec![],
+        questions: Default::default(),
+        tx,
+        rx,
+    });
+    events
+        .send(Event::Delta("Revisando el proyecto".into()))
+        .unwrap();
+    events
+        .send(Event::Question(Question {
+            id: json!(11),
+            title: "Ejecutar cargo check".into(),
+            choices: vec![Choice {
+                label: "Permitir una vez".into(),
+                response: json!({"id":11,"result":"yes"}),
+                open_url: None,
+            }],
+        }))
+        .unwrap();
+    assert!(app.poll_chat());
+    let mut terminal = Terminal::new(TestBackend::new(72, 24)).unwrap();
+    terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    for part in [
+        "Revisando el proyecto",
+        "Autorización pendiente",
+        "Ejecutar cargo check",
+        "/1  Permitir una vez",
+    ] {
+        assert!(screen.contains(part), "{part} missing from {screen}");
+    }
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    app.on_key(key(KeyCode::Enter));
+    assert!(wire.try_recv().is_err());
+    for code in [KeyCode::Char('/'), KeyCode::Char('1'), KeyCode::Enter] {
+        app.on_key(key(code));
+    }
+    assert!(matches!(wire.try_recv(), Ok(Wire::Reply(value)) if value["id"]==11));
+    assert!(app.chats[0].messages.is_empty());
+    events
+        .send(Event::Done(TurnResult {
+            text: "Revisando el proyecto".into(),
+            session: Some("s".into()),
+            failed: false,
+            checkpoint: None,
+        }))
+        .unwrap();
+    assert!(app.poll_chat());
+    assert_eq!(app.chats[0].messages.len(), 1);
+}
+
+#[test]
+fn junie_without_model_gets_one_and_resends_prompt() {
+    let (tx, _rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Junie, Path::new("/tmp"), "hola", None, &tx);
+    e.receive(&json!({"id":1,"result":{}})).unwrap();
+    let prompt = e.receive(&json!({"id":2,"result":{"sessionId":"s1"}})).unwrap();
+    assert_eq!(prompt[0]["method"], "session/prompt");
+    let set = e
+        .receive(&json!({"id":3,"error":{"code":-32002,"message":"No models","data":{"reason":"model_not_available"}}}))
+        .unwrap();
+    assert_eq!(set[0]["method"], "session/set_model");
+    assert_eq!(set[0]["params"]["sessionId"], "s1");
+    assert!(set[0]["params"]["modelId"].as_str().is_some_and(|m| !m.is_empty()));
+    assert_eq!(e.receive(&json!({"id":5,"result":{}})).unwrap(), prompt);
+    // Si ningún modelo sirve, el turno termina con un error claro (sin bucle).
+    let mut last = Ok(vec![]);
+    for _ in 0..5 {
+        last = e.receive(&json!({"id":5,"error":{"code":-32602,"message":"no"}}));
+        if last.is_err() { break; }
+    }
+    assert!(last.unwrap_err().contains("Junie no tiene"));
+}
+
+#[test]
+fn preset_model_follows_the_users_junie_level() {
+    let settings = json!({"mixForLaunch":"{\"level\":\"lite\"}"});
+    let mixes = json!({"catalog":{"presets":[
+        {"id":"lite","selection":{"modelId":"junie-lite"}},
+        {"id":"normal","selection":{"modelId":"gpt-x"}}]}});
+    assert_eq!(protocol::preset_model(&settings, &mixes).as_deref(), Some("junie-lite"));
+    assert_eq!(protocol::preset_model(&json!({}), &mixes), None);
+}
+
+#[test]
+fn acp_tool_calls_show_as_steps_between_paragraphs() {
+    let (tx, _rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Junie, Path::new("/tmp"), "hola", None, &tx);
+    e.receive(&json!({"id":2,"result":{"sessionId":"s1"}})).unwrap();
+    let up = |u: serde_json::Value| json!({"method":"session/update","params":{"update":u}});
+    e.receive(&up(json!({"sessionUpdate":"tool_call","toolCallId":"a","title":"stvn-docs requires authorization"}))).unwrap();
+    e.receive(&up(json!({"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"Voy a revisar."}}))).unwrap();
+    e.receive(&up(json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"cargo check"}))).unwrap();
+    e.receive(&up(json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","title":"cargo check"}))).unwrap();
+    e.receive(&up(json!({"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"Sin errores."}}))).unwrap();
+    assert_eq!(e.text, "Voy a revisar.\n● cargo check\n\nSin errores.");
+}
+
+/// Turno real con un agente instalado, imprimiendo cada evento con su hora:
+/// `ZK_CHAT_LIVE=1 ZK_AGENT=junie cargo test live_turn -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn live_turn() {
+    let agent = std::env::var("ZK_AGENT").unwrap_or_else(|_| "junie".into());
+    let prompt = std::env::var("ZK_PROMPT")
+        .unwrap_or_else(|_| "Ejecuta cargo check y resume el resultado en dos frases.".into());
+    let cwd = std::env::var_os("ZK_CWD").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap());
+    let shadow = crate::checkpoint::Shadow::open(&std::env::temp_dir().join("zk-live-data"), &cwd).ok();
+    let mut job = start(1, &agent, cwd, prompt, std::env::var("ZK_SESSION").ok(), shadow);
+    let t0 = std::time::Instant::now();
+    let (mut shown, mut status) = (0usize, String::new());
+    loop {
+        let poll = job.poll();
+        if job.text.len() > shown {
+            println!("{:6.2}s TEXTO +{:?}", t0.elapsed().as_secs_f32(), &job.text[shown..]);
+            shown = job.text.len();
+        }
+        if job.status != status {
+            status = job.status.clone();
+            println!("{:6.2}s ESTADO {:?}", t0.elapsed().as_secs_f32(), status.chars().take(120).collect::<String>());
+        }
+        if let Some(q) = job.questions.front() {
+            println!("PREGUNTA {:?} {:?}", q.title, q.choices.iter().map(|c| &c.label).collect::<Vec<_>>());
+            assert!(job.choose(0));
+        }
+        match poll {
+            Poll::Done(r) => {
+                println!("FIN failed={} session={:?} fotos={:?}\n{}", r.failed, r.session, r.checkpoint, r.text);
+                assert!(!r.failed);
+                break;
+            }
+            Poll::Gone => panic!("canal cerrado"),
+            _ => std::thread::sleep(Duration::from_millis(30)),
+        }
+        assert!(t0.elapsed() < Duration::from_secs(280), "sin respuesta");
+    }
+}
