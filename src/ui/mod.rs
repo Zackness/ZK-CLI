@@ -39,6 +39,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(sel) = app.installer {
         draw_installer(frame, frame.area(), sel, t);
     }
+    if app.completion.is_some() && app.active_panel == Panel::Editor {
+        draw_completion(frame, frame.area(), app, t);
+    }
     if app.review.is_some() {
         draw_review(frame, frame.area(), app, t);
     }
@@ -1323,6 +1326,7 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let show_cursor = active && !app.show_help && app.settings.is_none() && app.installer.is_none();
+    app.editor_cursor = None;
     let ed = &mut app.editor;
 
     let digits = ed.lines.len().to_string().len().max(3);
@@ -1330,6 +1334,7 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
     let text_w = (inner.width as usize).saturating_sub(gutter_w).max(1);
     let h = inner.height as usize;
     app.editor_text = (inner.x + gutter_w as u16, inner.y, text_w as u16, inner.height);
+    let diags: Vec<crate::lsp::Diag> = app.diags().to_vec();
     let ed = &mut app.editor;
 
     ed.ensure_visible(h, text_w);
@@ -1344,7 +1349,15 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
         }
         let is_cur = idx == ed.cy;
         let row_bg = if is_cur { t.line_bg } else { t.bg };
-        let num_style = if is_cur {
+        let worst = diags.iter().filter(|d| d.line == idx).map(|d| d.severity).min();
+        let diag_color = |sev: u8| match sev {
+            1 => t.warn,
+            2 => t.accent_alt,
+            _ => t.fg_dim,
+        };
+        let num_style = if let Some(sev) = worst {
+            Style::default().fg(diag_color(sev)).bg(row_bg).add_modifier(Modifier::BOLD)
+        } else if is_cur {
             Style::default()
                 .fg(t.accent)
                 .bg(row_bg)
@@ -1352,14 +1365,34 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             t.muted()
         };
+        let mark = match worst {
+            Some(1) => "●",
+            Some(2) => "▲",
+            Some(_) => "·",
+            None => " ",
+        };
 
         let mut spans = vec![
-            Span::styled(format!("{:>digits$} ", idx + 1), num_style),
+            Span::styled(format!("{:>w$}{mark}", idx + 1, w = digits.saturating_sub(1)), num_style),
             Span::styled("│ ", Style::default().fg(t.fg_dim).bg(row_bg)),
         ];
 
         let sel = Style::default().bg(t.select_bg).fg(t.fg_bright);
-        let cells = ed.line_cells_sel(idx, Style::default().fg(t.fg_bright).bg(row_bg), Some(sel));
+        let mut cells = ed.line_cells_sel(idx, Style::default().fg(t.fg_bright).bg(row_bg), Some(sel));
+        // Subraya el tramo de cada error o advertencia.
+        for d in diags.iter().filter(|d| d.line <= idx && d.end_line >= idx) {
+            let line = &ed.lines[idx];
+            let len = line.chars().count();
+            let from = if d.line == idx { crate::lsp::from_utf16(line, d.start16) } else { 0 };
+            let to = if d.end_line == idx { crate::lsp::from_utf16(line, d.end16) } else { len };
+            let (a, b) = ed.cell_range(idx, from, to.max(from + 1).min(len.max(from + 1)));
+            let ul = Style::default()
+                .add_modifier(Modifier::UNDERLINED)
+                .underline_color(diag_color(d.severity));
+            for c in cells.iter_mut().take(b).skip(a) {
+                c.style = c.style.patch(ul);
+            }
+        }
         let bg = Some(row_bg);
         spans.extend(clip_cells(&cells, ed.scroll_x, text_w, bg));
         lines.push(Line::from(spans));
@@ -1372,8 +1405,52 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
         let y = inner.y + (ed.cy - ed.scroll_y) as u16;
         if x < inner.x + inner.width && y < inner.y + inner.height {
             frame.set_cursor_position(Position::new(x, y));
+            app.editor_cursor = Some((x, y));
         }
     }
+}
+
+/// Lista de autocompletado debajo (o encima) del cursor del editor.
+fn draw_completion(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
+    let (Some(c), Some((cx, cy))) = (app.completion.as_ref(), app.editor_cursor) else { return };
+    let rows = c.shown.len().min(8) as u16;
+    if rows == 0 {
+        return;
+    }
+    let w = c
+        .shown
+        .iter()
+        .take(50)
+        .map(|i| c.items[*i].label.chars().count() + c.items[*i].detail.chars().count().min(30) + 4)
+        .max()
+        .unwrap_or(20)
+        .clamp(16, 70) as u16;
+    let w = w.min(area.width);
+    let x = cx.saturating_sub(1).min(area.x + area.width - w);
+    let below = cy + 1 + rows <= area.y + area.height;
+    let y = if below { cy + 1 } else { cy.saturating_sub(rows) };
+    let rect = Rect::new(x, y, w, rows);
+    frame.render_widget(Clear, rect);
+    let start = c.sel.saturating_sub(rows as usize - 1);
+    let lines: Vec<Line> = c
+        .shown
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(rows as usize)
+        .map(|(n, i)| {
+            let it = &c.items[*i];
+            let on = n == c.sel;
+            let style = if on { t.selected() } else { Style::default().fg(t.fg_bright).bg(t.line_bg) };
+            let room = (w as usize).saturating_sub(it.label.chars().count() + 2);
+            let detail: String = it.detail.chars().take(room.saturating_sub(1)).collect();
+            Line::from(vec![
+                Span::styled(format!(" {}", it.label), style),
+                Span::styled(format!("{:>room$}", detail), if on { style } else { Style::default().fg(t.fg_dim).bg(t.line_bg) }),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).style(Style::default().bg(t.line_bg)), rect);
 }
 
 // ----------------------------------------------------------------- archivos
@@ -1605,14 +1682,36 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    // Derecha: lenguaje + posición (solo con el editor enfocado).
+    // Derecha: error de la línea, estado del servidor, conteo, lenguaje y posición.
     let right = if editing_panel {
-        format!(" {}  Ln {}, Col {} ", ed.lang_name(), ed.cy + 1, ed.cx + 1)
+        let diags = app.diags();
+        let errs = diags.iter().filter(|d| d.severity == 1).count();
+        let warns = diags.iter().filter(|d| d.severity == 2).count();
+        let here = diags.iter().filter(|d| d.line == ed.cy).min_by_key(|d| d.severity);
+        let mut r = String::new();
+        if let Some(d) = here {
+            let room = (area.width as usize / 2).max(20);
+            let msg: String = d.message.chars().take(room).collect();
+            r.push_str(&format!(" {} {msg} ", if d.severity == 1 { "✖" } else { "▲" }));
+        } else if !app.lsp.status.is_empty() {
+            r.push_str(&format!(" {} ", app.lsp.status.chars().take(50).collect::<String>()));
+        }
+        if errs + warns > 0 {
+            r.push_str(&format!(" ✖{errs} ▲{warns} "));
+        }
+        r.push_str(&format!(" {}  Ln {}, Col {} ", ed.lang_name(), ed.cy + 1, ed.cx + 1));
+        r
     } else {
         String::new()
     };
-    let left_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     let total = area.width as usize;
+    let right: String = right.chars().take(total.saturating_sub(12)).collect();
+    // Si no cabe, se recortan las pistas de teclas (lo de la derecha importa más).
+    let mut left_w: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    while left_w + right.chars().count() >= total && spans.len() > 2 {
+        spans.pop();
+        left_w = spans.iter().map(|s| s.content.chars().count()).sum();
+    }
     if left_w + right.chars().count() < total {
         let pad = total - left_w - right.chars().count();
         spans.push(Span::styled(" ".repeat(pad), txt));
@@ -1651,6 +1750,8 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from("  Pestañas      Alt+N/P o Ctrl+RePág/AvPág · Ctrl+W cerrar · clic"),
         Line::from("  Alt+V         editor estilo Vim / estilo VS Code"),
         Line::from("  Alt+G         git: ver cambios, preparar, commit y descartar"),
+        Line::from("  F12           ir a la definición · Ctrl+Espacio autocompletar"),
+        Line::from("  Alt+E / Alt+Shift+E  siguiente / anterior error del archivo"),
         Line::from("  Editor        escribe directo · Shift+flechas o arrastrar selecciona"),
         Line::from("                Ctrl+C/X/V copiar/cortar/pegar · Ctrl+Z/Y · Ctrl+A"),
         Line::from(""),
@@ -2052,6 +2153,63 @@ mod tests {
         assert_eq!(app.editor.lines[0], "be");
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.git.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Con rust-analyzer real: `ZK_LSP_LIVE=1 cargo test lsp_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn lsp_live_rust_analyzer_errors_definition_and_completion() {
+        use std::time::{Duration, Instant};
+        let base = std::env::temp_dir().join(format!("zk-lsp-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        let src = "fn doble(x: i32) -> i32 {\n    x * 2\n}\n\nfn main() {\n    let n: i32 = \"texto\";\n    let s = String::new();\n    println!(\"{}\", doble(n));\n    s\n}\n";
+        std::fs::write(base.join("src/main.rs"), src).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let main = base.join("src/main.rs");
+        let mut app = App::new(base.clone(), Some(main.clone()), None, false);
+        let wait = |app: &mut App, what: &str, ok: &dyn Fn(&App) -> bool| {
+            let t0 = Instant::now();
+            while !ok(app) {
+                app.lsp_tick();
+                assert!(t0.elapsed() < Duration::from_secs(180), "rust-analyzer no respondió: {what}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            println!("{:5.1}s {what}", t0.elapsed().as_secs_f32());
+        };
+        wait(&mut app, "error de tipos en la línea 6", &|a| a.diags().iter().any(|d| d.line == 5 && d.severity == 1));
+        if std::env::var_os("ZK_SHOW").is_some() {
+            app.editor.select((5, 8), (5, 8));
+            app.editor.anchor = None;
+            app.focus(Panel::Editor);
+            let mut t = Terminal::new(TestBackend::new(130, 22)).unwrap();
+            t.draw(|f| draw(f, &mut app)).unwrap();
+            println!("{}", screen_text(&t));
+        }
+
+        // F12 sobre `doble` (línea 8) va a su definición (línea 1).
+        let col = app.editor.lines[7].find("doble").unwrap() + 1;
+        app.editor.select((7, col), (7, col));
+        app.editor.anchor = None;
+        app.on_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
+        wait(&mut app, "definición", &|a| a.editor.cy == 0);
+        assert_eq!(app.editor.cx, 3);
+
+        // Autocompletado tras `s.` sugiere métodos de String.
+        app.editor.select((8, 5), (8, 5));
+        app.editor.anchor = None;
+        app.focus(Panel::Editor);
+        app.on_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+        wait(&mut app, "autocompletado", &|a| a.completion.is_some());
+        for c in "pus".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let c = app.completion.as_ref().expect("sigue abierto al filtrar");
+        assert!(c.items[c.shown[0]].label.starts_with("push"), "{:?}", c.items[c.shown[0]].label);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.editor.lines[8].trim_start().starts_with("s.push"), "{}", app.editor.lines[8]);
         let _ = std::fs::remove_dir_all(&base);
     }
 

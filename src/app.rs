@@ -60,6 +60,17 @@ pub enum Dir {
 }
 
 /// Qué hace un clic en esa zona de la pantalla.
+/// Lista de autocompletado sobre el editor.
+pub struct CompletionUi {
+    pub items: Vec<crate::lsp::Completion>,
+    /// Índices de `items` que coinciden con lo escrito.
+    pub shown: Vec<usize>,
+    pub sel: usize,
+    /// Línea y columna donde empieza la palabra que se completa.
+    pub line: usize,
+    pub start: usize,
+}
+
 /// Acción del panel Archivos que espera texto o confirmación.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PromptKind {
@@ -157,6 +168,15 @@ pub struct App {
     close_armed: bool,
     /// Selector abierto: archivos (Ctrl+P) o repos (Alt+O).
     pub picker: Option<crate::finder::Picker>,
+    /// Servidores de lenguaje del repo (errores, definición, autocompletado).
+    pub lsp: crate::lsp::Manager,
+    lsp_enabled: bool,
+    /// Revisión del editor vista y cuándo cambió (para enviar cambios tras una pausa).
+    lsp_seen: (Option<PathBuf>, u64, Instant),
+    /// Autocompletado abierto en el editor.
+    pub completion: Option<CompletionUi>,
+    /// Posición en pantalla del cursor del editor (para el autocompletado).
+    pub editor_cursor: Option<(u16, u16)>,
     /// Panel de git abierto (Alt+G).
     pub git: Option<crate::git::GitPanel>,
     /// Rama actual del repo (None si no es un repo de git).
@@ -222,6 +242,7 @@ impl App {
         };
         let saved_tabs = saved.get("tabs").cloned();
 
+        let tree_root_for_lsp = root.clone();
         let mut tree = FileTree::new(root);
         let mut editor = Editor::scratch();
         let mut active_panel = Panel::Editor;
@@ -310,6 +331,11 @@ impl App {
             vim,
             find: None,
             editor_text: (0, 0, 0, 0),
+            lsp: crate::lsp::Manager::new(tree_root_for_lsp.clone()),
+            lsp_enabled: !cfg!(test) || std::env::var_os("ZK_LSP_LIVE").is_some(),
+            lsp_seen: (None, 0, Instant::now()),
+            completion: None,
+            editor_cursor: None,
             git: None,
             branch: None,
             prompt: None,
@@ -1145,6 +1171,171 @@ impl App {
         false
     }
 
+    // ------------------------------------------------------------------ LSP
+
+    /// Envía cambios a los servidores y procesa sus respuestas. Devuelve si hay que redibujar.
+    pub fn lsp_tick(&mut self) -> bool {
+        if !self.lsp_enabled {
+            return false;
+        }
+        if let Some(path) = self.editor.path.clone() {
+            let rev = self.editor.revision;
+            if self.lsp_seen.0.as_ref() != Some(&path) || self.lsp_seen.1 != rev {
+                self.lsp_seen = (Some(path.clone()), rev, Instant::now());
+            }
+            let idle = self.lsp_seen.2.elapsed() >= Duration::from_millis(250);
+            if idle || !self.lsp.has_server(&path) {
+                let text = self.editor.text();
+                if let Some(msg) = self.lsp.sync(&path, &text, rev) {
+                    self.notice = msg;
+                }
+            }
+        }
+        let mut changed = self.lsp.poll();
+        for ev in std::mem::take(&mut self.lsp.events) {
+            changed = true;
+            match ev {
+                crate::lsp::Event::Goto(path, line, c16) => {
+                    self.open_file(path.clone());
+                    if self.editor.path.as_ref() == Some(&path) {
+                        let line = line.min(self.editor.lines.len().saturating_sub(1));
+                        let col = crate::lsp::from_utf16(&self.editor.lines[line], c16);
+                        self.editor.select((line, col), (line, col));
+                        self.editor.anchor = None;
+                    }
+                }
+                crate::lsp::Event::NotFound(msg) => self.notice = msg,
+                crate::lsp::Event::Status(s) => self.notice = s,
+                crate::lsp::Event::Completions { path, line, items } => {
+                    if self.editor.path.as_ref() == Some(&path) && self.editor.cy == line && !items.is_empty() {
+                        let start = self.editor.word_start();
+                        self.completion = Some(CompletionUi { items, shown: vec![], sel: 0, line, start });
+                        self.refilter_completion();
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Diagnósticos del archivo abierto.
+    pub fn diags(&self) -> &[crate::lsp::Diag] {
+        self.editor.path.as_ref().and_then(|p| self.lsp.diags.get(p)).map_or(&[], Vec::as_slice)
+    }
+
+    fn goto_definition(&mut self) {
+        let Some(path) = self.editor.path.clone() else { return };
+        let line = &self.editor.lines[self.editor.cy];
+        let c16 = crate::lsp::to_utf16(line, self.editor.cx);
+        if !self.lsp.definition(&path, self.editor.cy, c16) {
+            self.notice = "Sin servidor de lenguaje para este archivo".into();
+        }
+    }
+
+    fn request_completion(&mut self) {
+        let Some(path) = self.editor.path.clone() else { return };
+        let line = &self.editor.lines[self.editor.cy];
+        let c16 = crate::lsp::to_utf16(line, self.editor.cx);
+        // Primero los cambios pendientes, para que el servidor vea lo último escrito.
+        let text = self.editor.text();
+        self.lsp.sync(&path, &text, self.editor.revision);
+        if !self.lsp.completion(&path, self.editor.cy, c16) {
+            self.notice = "Sin servidor de lenguaje para este archivo".into();
+        }
+    }
+
+    /// Alt+E / Alt+Shift+E: siguiente o anterior error del archivo.
+    fn next_diag(&mut self, dir: isize) {
+        let (cy, cx) = (self.editor.cy, self.editor.cx);
+        let mut spots: Vec<(usize, usize)> = self
+            .diags()
+            .iter()
+            .filter(|d| d.line < self.editor.lines.len())
+            .map(|d| (d.line, crate::lsp::from_utf16(&self.editor.lines[d.line], d.start16)))
+            .collect();
+        if spots.is_empty() {
+            self.notice = "Sin errores ni advertencias en este archivo".into();
+            return;
+        }
+        spots.sort();
+        spots.dedup();
+        let target = if dir > 0 {
+            spots.iter().find(|p| **p > (cy, cx)).or(spots.first())
+        } else {
+            spots.iter().rev().find(|p| **p < (cy, cx)).or(spots.last())
+        };
+        if let Some(&(y, x)) = target {
+            self.focus(Panel::Editor);
+            self.editor.select((y, x), (y, x));
+            self.editor.anchor = None;
+        }
+    }
+
+    /// Tras una tecla en el editor: refiltra el autocompletado o lo abre tras `.` / `::`.
+    fn after_editor_key(&mut self, key: KeyEvent) {
+        if self.completion.is_some() {
+            let ident = matches!(key.code, KeyCode::Char(c) if c.is_alphanumeric() || c == '_')
+                || key.code == KeyCode::Backspace;
+            if ident {
+                self.refilter_completion();
+            } else {
+                self.completion = None;
+            }
+        }
+        if let KeyCode::Char(c) = key.code {
+            let line = &self.editor.lines[self.editor.cy];
+            let before: Vec<char> = line.chars().take(self.editor.cx).collect();
+            let trigger = c == '.' || (c == ':' && before.len() >= 2 && before[before.len() - 2] == ':');
+            if trigger && self.editor.mode.writes() && self.editor.path.as_ref().is_some_and(|p| self.lsp.has_server(p)) {
+                self.request_completion();
+            }
+        }
+    }
+
+    fn refilter_completion(&mut self) {
+        let Some(c) = self.completion.as_mut() else { return };
+        if self.editor.cy != c.line || self.editor.cx < c.start {
+            self.completion = None;
+            return;
+        }
+        let prefix: String = self.editor.lines[c.line].chars().skip(c.start).take(self.editor.cx - c.start).collect();
+        let p = prefix.to_lowercase();
+        let mut starts: Vec<usize> = vec![];
+        let mut contains: Vec<usize> = vec![];
+        for (i, it) in c.items.iter().enumerate() {
+            let l = it.label.to_lowercase();
+            if l.starts_with(&p) {
+                starts.push(i);
+            } else if !p.is_empty() && l.contains(&p) {
+                contains.push(i);
+            }
+        }
+        starts.extend(contains);
+        c.shown = starts;
+        c.sel = c.sel.min(c.shown.len().saturating_sub(1));
+        if c.shown.is_empty() {
+            self.completion = None;
+        }
+    }
+
+    /// Teclas con el autocompletado abierto. Devuelve true si las consumió.
+    fn completion_key(&mut self, key: KeyEvent) -> bool {
+        let Some(c) = self.completion.as_mut() else { return false };
+        match key.code {
+            KeyCode::Esc => self.completion = None,
+            KeyCode::Up => c.sel = (c.sel + c.shown.len() - 1) % c.shown.len().max(1),
+            KeyCode::Down => c.sel = (c.sel + 1) % c.shown.len().max(1),
+            KeyCode::Enter | KeyCode::Tab => {
+                let Some(it) = c.shown.get(c.sel).and_then(|i| c.items.get(*i)).cloned() else { return false };
+                let start = c.start;
+                self.completion = None;
+                self.editor.replace_before_cursor(start, &it.insert);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn open_git(&mut self) {
         match crate::git::GitPanel::open(&self.tree.root) {
             Ok(p) => {
@@ -1629,6 +1820,7 @@ impl App {
             KeyCode::F(5) => return self.toggle_panel(Panel::Terminal),
             KeyCode::F(6) => return self.open_settings(),
             KeyCode::F(7) => return self.open_launcher(),
+            KeyCode::F(12) => return self.goto_definition(),
             KeyCode::F(8) => return self.cycle_chats(1),
             KeyCode::F(9) => return self.cycle_chats(-1),
             _ => {}
@@ -1660,6 +1852,11 @@ impl App {
 
         if ctrl && key.code == KeyCode::Char('s') {
             self.editor.save();
+            if let Some(p) = self.editor.path.clone() {
+                if !self.editor.dirty {
+                    self.lsp.saved(&p);
+                }
+            }
             return;
         }
         if ctrl && key.code == KeyCode::Char('p') {
@@ -1705,10 +1902,17 @@ impl App {
 
         match self.active_panel {
             Panel::Editor => {
+                if self.completion_key(key) {
+                    return;
+                }
+                if ctrl && matches!(key.code, KeyCode::Char(' ') | KeyCode::Char('@')) {
+                    return self.request_completion();
+                }
                 self.editor.on_key(key);
                 if let Some(text) = self.editor.clipboard_out.take() {
                     crate::clipboard::copy(&text);
                 }
+                self.after_editor_key(key);
             }
             Panel::Files => self.files_key(key),
             Panel::Agents | Panel::Terminal => {}
@@ -2047,6 +2251,8 @@ impl App {
             KeyCode::Char('o') => self.open_repo_picker(),
             KeyCode::Char('f') => self.open_project_search(),
             KeyCode::Char('g') => self.open_git(),
+            KeyCode::Char('e') => self.next_diag(1),
+            KeyCode::Char('E') => self.next_diag(-1),
             _ => return false,
         }
         true

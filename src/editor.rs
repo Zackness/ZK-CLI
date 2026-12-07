@@ -454,6 +454,54 @@ impl Editor {
         self.want_x = self.cx;
     }
 
+    /// Reemplaza el texto entre `from` y el cursor (autocompletado).
+    pub fn replace_before_cursor(&mut self, from: usize, text: &str) {
+        self.checkpoint();
+        self.typing = false;
+        self.anchor = None;
+        let from = from.min(self.cx);
+        let line = &mut self.lines[self.cy];
+        let (a, b) = (byte_idx(line, from), byte_idx(line, self.cx));
+        line.replace_range(a..b, "");
+        self.cx = from;
+        self.insert_text(text);
+    }
+
+    /// Inicio de la palabra (letras, números, _) que termina en el cursor.
+    pub fn word_start(&self) -> usize {
+        let chars: Vec<char> = self.lines[self.cy].chars().collect();
+        let mut x = self.cx.min(chars.len());
+        while x > 0 && (chars[x - 1].is_alphanumeric() || chars[x - 1] == '_') {
+            x -= 1;
+        }
+        x
+    }
+
+    /// Celdas de pantalla [inicio, fin) que ocupan los caracteres [from, to) de la línea.
+    pub fn cell_range(&self, idx: usize, from: usize, to: usize) -> (usize, usize) {
+        let mut col = 0;
+        let (mut a, mut b) = (usize::MAX, usize::MAX);
+        let mut cells = 0;
+        for (i, c) in self.lines[idx].chars().enumerate() {
+            if i == from {
+                a = cells;
+            }
+            if i == to {
+                b = cells;
+            }
+            let n = if c == '\t' { TAB - col % TAB } else { 1 };
+            col += char_width(c, col);
+            cells += n;
+        }
+        if a == usize::MAX {
+            a = cells;
+        }
+        if b == usize::MAX {
+            b = cells;
+        }
+        (a, b.max(a + 1))
+    }
+
     /// Copia la selección, o la línea entera si no hay.
     fn copy(&mut self, cut: bool) {
         let (text, whole_line) = match self.selected_text() {

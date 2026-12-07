@@ -8,6 +8,7 @@ mod finder;
 mod git;
 mod highlight;
 mod knowledge;
+mod lsp;
 mod persist;
 mod pty;
 mod review;
@@ -233,6 +234,8 @@ impl Workspaces {
                 a.terms.take_dirty();
                 a.agents.take_dirty();
                 a.poll_chat();
+                a.lsp.poll();
+                a.lsp.events.clear();
                 a.persist_tick(false);
             }
         }
@@ -274,7 +277,7 @@ fn run(terminal: &mut Term, ws: &mut Workspaces) -> io::Result<()> {
         }
 
         // `|` (no `||`) para consumir las marcas de ambos grupos de PTY.
-        if app.terms.take_dirty() | app.agents.take_dirty() | app.poll_chat() | app.poll_search() {
+        if app.terms.take_dirty() | app.agents.take_dirty() | app.poll_chat() | app.poll_search() | app.lsp_tick() {
             needs_draw = true;
         }
 
