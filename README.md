@@ -103,6 +103,7 @@ F7 abre un chat con **Junie, Codex, Claude Code o Gemini CLI**. Cada uno corre p
 
 - **`@archivo`** en el mensaje abre el buscador; el contenido del archivo viaja con el mensaje.
 - **Varios chats responden a la vez**: Junie con el backend y Codex con el frontend, cada uno en su chat (● en la lista).
+- **Mismo encargo a varios agentes (Alt+A)**: eliges 2 o 3 agentes y escribes el encargo una vez. Cada uno trabaja en su propia copia del repo (`git worktree`, con tus cambios sin commit incluidos), sin pisarse. Revisas lo que hizo cada uno con Ctrl+D y, en la revisión, **T** trae al repo los cambios del que te convenza. Cerrar su chat borra la copia.
 - **Ctrl+D revisa lo que cambió el agente** en ese turno: diff por archivo, aceptar o rechazar por archivo o por bloque, o deshacer el turno completo. Funciona con cualquier agente y no toca tu `.git`.
 - La conversación se guarda; al volver a abrir el repo sigue ahí.
 - Ctrl+O abre el agente en una terminal (para iniciar sesión o autorizar un servidor MCP).

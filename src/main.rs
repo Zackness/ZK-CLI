@@ -10,6 +10,7 @@ mod highlight;
 mod knowledge;
 mod lsp;
 mod persist;
+mod parallel;
 mod pty;
 mod review;
 mod search;

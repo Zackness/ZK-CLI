@@ -39,7 +39,7 @@ pub struct FileDiff {
 }
 
 /// FNV-1a: nombre estable de la carpeta sombra para cada proyecto.
-fn fnv(s: &str) -> u64 {
+pub(crate) fn fnv(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {
         h ^= b as u64;
@@ -189,6 +189,26 @@ impl Shadow {
                 Err(e) => Err(e.to_string()),
             }
         }
+    }
+
+    /// Parche binario con los cambios de `a` a `b` (para llevarlos a otra carpeta).
+    pub fn diff_patch(&self, a: &str, b: &str) -> Result<Vec<u8>, String> {
+        self.git_bytes(&["diff", "--binary", "--no-renames", "--no-color", "--no-ext-diff", a, b])
+    }
+
+    /// Aplica un parche sobre la carpeta del proyecto.
+    pub fn apply_patch(&self, patch: &[u8]) -> Result<(), String> {
+        let file = self.git_dir.join("zk-apply.patch");
+        std::fs::write(&file, patch).map_err(|e| e.to_string())?;
+        let res = self.git(&["apply", "--binary", "--whitespace=nowarn", &file.to_string_lossy()]);
+        let _ = std::fs::remove_file(&file);
+        res.map(|_| ()).map_err(|e| {
+            if e.contains("does not apply") || e.contains("patch failed") || e.contains("already exists") {
+                format!("choca con cambios que hiciste después en el repo: {e}")
+            } else {
+                e
+            }
+        })
     }
 
     /// Deshace un solo bloque sobre el archivo actual.

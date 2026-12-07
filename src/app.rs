@@ -60,6 +60,18 @@ pub enum Dir {
 }
 
 /// Qué hace un clic en esa zona de la pantalla.
+/// Agentes que pueden trabajar en paralelo (los que zk maneja como chat propio).
+pub const PARALLEL_AGENTS: &[&str] = &["junie", "codex", "claude", "gemini"];
+
+/// Ventana para mandar un mismo encargo a varios agentes.
+pub struct ParallelUi {
+    /// (comando del agente, instalado, elegido)
+    pub agents: Vec<(&'static str, bool, bool)>,
+    pub sel: usize,
+    pub text: String,
+    pub note: String,
+}
+
 /// Lista de autocompletado sobre el editor.
 pub struct CompletionUi {
     pub items: Vec<crate::lsp::Completion>,
@@ -150,6 +162,10 @@ pub struct App {
     pub chat_lines: usize,
     /// El panel de agentes muestra un PTY (instalador), no el chat.
     pub show_agent_pty: bool,
+    /// Carpeta de datos de la app (puntos de restauración, copias para agentes).
+    pub data: PathBuf,
+    /// Ventana «mismo encargo a varios agentes» (Alt+A).
+    pub parallel: Option<ParallelUi>,
     /// Turnos de chat en marcha (varios chats pueden responder a la vez).
     pub(crate) chat_jobs: Vec<crate::chat::Running>,
     /// Repo sombra para los puntos de restauración (se crea al primer turno).
@@ -327,6 +343,8 @@ impl App {
             chat_lines: 0,
             show_agent_pty: false,
             chat_jobs: Vec::new(),
+            data: crate::persist::data_dir(),
+            parallel: None,
             shadow: None,
             review: None,
             vim,
@@ -990,8 +1008,17 @@ impl App {
             st.chat_message(id, "user", &text);
             st.flush();
         }
-        let cwd = self.tree.root.clone();
-        let shadow = self.checkpoints();
+        let (cwd, shadow) = match self.worktree_of(id) {
+            Some(w) => {
+                let shadow = if cfg!(test) && std::env::var_os("ZK_CHAT_LIVE").is_none() {
+                    None
+                } else {
+                    crate::checkpoint::Shadow::open(&self.data, &w.dir).ok()
+                };
+                (w.dir, shadow)
+            }
+            None => (self.tree.root.clone(), self.checkpoints()),
+        };
         self.chat_jobs.push(crate::chat::start(id, &agent, cwd, prompt, session, shadow));
         let label = preset.unwrap_or("el agente");
         self.notice = format!("{label} está respondiendo — la conversación ya quedó guardada");
@@ -1040,8 +1067,9 @@ impl App {
         let agent = c.agent.clone();
         let session = c.cli_session.clone();
         let draft = c.draft.clone();
+        let chat_shadow = self.shadow_for(id);
         let summary = result.checkpoint.as_ref().and_then(|(before, after)| {
-            let shadow = self.shadow.as_ref()?;
+            let shadow = chat_shadow.as_ref()?;
             let mut changes = shadow.changes(before, after).ok()?;
             changes.sort_by(|a, b| a.path.cmp(&b.path));
             (!changes.is_empty()).then(|| crate::review::summary_body(before, after, &changes))
@@ -1078,10 +1106,165 @@ impl App {
             return None;
         }
         if self.shadow.is_none() {
-            match crate::checkpoint::Shadow::open(&crate::persist::data_dir(), &self.tree.root) {
+            match crate::checkpoint::Shadow::open(&self.data, &self.tree.root) {
                 Ok(s) => self.shadow = Some(s),
                 Err(e) => self.notice = format!("Sin puntos de restauración: {e}"),
             }
+        }
+        self.shadow.clone()
+    }
+
+    /// Copia aislada del repo en la que trabaja el chat (agentes en paralelo).
+    pub fn worktree_of(&self, id: i64) -> Option<crate::parallel::Worktree> {
+        self.chats
+            .iter()
+            .find(|c| c.id == id)?
+            .messages
+            .iter()
+            .find(|m| m.role == "worktree")
+            .and_then(|m| crate::parallel::Worktree::from_body(&m.body))
+    }
+
+    /// Puntos de restauración del chat: los de su copia o los del repo.
+    fn shadow_for(&mut self, id: i64) -> Option<crate::checkpoint::Shadow> {
+        if let Some(w) = self.worktree_of(id) {
+            return crate::checkpoint::Shadow::open(&self.data, &w.dir).ok();
+        }
+        if self.shadow.is_none() {
+            self.shadow = crate::checkpoint::Shadow::open(&self.data, &self.tree.root).ok();
+        }
+        self.shadow.clone()
+    }
+
+    fn open_parallel(&mut self) {
+        let mut agents: Vec<(&'static str, bool, bool)> = PARALLEL_AGENTS
+            .iter()
+            .map(|a| (*a, crate::agents::is_installed(a), false))
+            .collect();
+        // Por defecto, los dos o tres primeros instalados.
+        for a in agents.iter_mut().filter(|a| a.1).take(3) {
+            a.2 = true;
+        }
+        let note = if agents.iter().filter(|a| a.1).count() < 2 {
+            "Necesitas al menos dos agentes instalados (F7 ofrece instalarlos)".into()
+        } else {
+            String::new()
+        };
+        self.parallel = Some(ParallelUi { agents, sel: 0, text: String::new(), note });
+    }
+
+    fn parallel_key(&mut self, key: KeyEvent) {
+        let Some(p) = self.parallel.as_mut() else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.parallel = None,
+            KeyCode::Up => p.sel = (p.sel + p.agents.len() - 1) % p.agents.len(),
+            KeyCode::Down => p.sel = (p.sel + 1) % p.agents.len(),
+            KeyCode::Tab => {
+                let a = &mut p.agents[p.sel];
+                if a.1 {
+                    a.2 = !a.2;
+                } else {
+                    p.note = format!("{} no está instalado", a.0);
+                }
+            }
+            KeyCode::Backspace => {
+                p.text.pop();
+            }
+            KeyCode::Char(c) if !ctrl => p.text.push(c),
+            KeyCode::Enter => self.launch_parallel(),
+            _ => {}
+        }
+    }
+
+    /// Crea una copia del repo y un chat por agente elegido, y les manda el encargo.
+    fn launch_parallel(&mut self) {
+        let Some(p) = self.parallel.as_mut() else { return };
+        let text = p.text.trim().to_owned();
+        let chosen: Vec<&'static str> = p.agents.iter().filter(|a| a.2).map(|a| a.0).collect();
+        if text.is_empty() {
+            p.note = "Escribe el encargo".into();
+            return;
+        }
+        if chosen.len() < 2 {
+            p.note = "Elige al menos dos agentes (Tab marca o desmarca)".into();
+            return;
+        }
+        let group = crate::persist::new_session_id();
+        let short: String = text.chars().take(32).collect::<String>().replace('\n', " ");
+        let mut ids = vec![];
+        for agent in &chosen {
+            let w = match crate::parallel::create(&self.tree.root, &self.data, group, agent) {
+                Ok(w) => w,
+                Err(e) => {
+                    if let Some(p) = self.parallel.as_mut() {
+                        p.note = e;
+                    }
+                    return;
+                }
+            };
+            let name = PRESETS.iter().find(|p| p.command == *agent).map_or(*agent, |p| p.name);
+            let id = crate::persist::new_session_id();
+            let title = format!("⇉ {short} · {name}");
+            let meta = w.to_body();
+            if let Some(st) = &self.store {
+                st.upsert_chat(id, agent, &title, None, "");
+                st.chat_message(id, "worktree", &meta);
+            }
+            self.chats.push(StoredChat {
+                id,
+                agent: (*agent).into(),
+                title,
+                cli_session: None,
+                draft: String::new(),
+                messages: vec![crate::persist::StoredMsg { role: "worktree".into(), body: meta }],
+            });
+            ids.push(id);
+        }
+        self.parallel = None;
+        for id in ids {
+            self.open_chat = Some(id);
+            self.composer = text.clone();
+            self.send_chat();
+        }
+        // Vuelve a la lista: ahí se ve a todos respondiendo.
+        self.stash_draft();
+        self.open_chat = None;
+        self.show_agent_pty = false;
+        self.focus(Panel::Agents);
+        self.notice = format!("{} agentes trabajando, cada uno en su copia · Ctrl+D en cada chat para revisar y T para traer al repo", chosen.len());
+    }
+
+    /// T en la revisión de un chat en paralelo: trae al repo todo lo que hizo ese agente.
+    fn bring_worktree(&mut self, id: i64) {
+        let Some(w) = self.worktree_of(id) else { return };
+        let main = match self.shadow_for_root() {
+            Some(s) => s,
+            None => {
+                self.notice = "No se pudo abrir los puntos de restauración del repo".into();
+                return;
+            }
+        };
+        match crate::parallel::bring(&w, &self.data, &main) {
+            Ok(n) => {
+                let open: Vec<PathBuf> = self
+                    .tabs
+                    .iter()
+                    .flatten()
+                    .chain(std::iter::once(&self.editor))
+                    .filter_map(|e| e.path.clone())
+                    .collect();
+                self.reload_files(&open);
+                self.tree.refresh();
+                self.notice = format!("Traídos {n} archivos al repo · Alt+G para verlos o descartarlos");
+            }
+            Err(e) => self.notice = e,
+        }
+    }
+
+    fn shadow_for_root(&mut self) -> Option<crate::checkpoint::Shadow> {
+        if self.shadow.is_none() {
+            self.shadow = crate::checkpoint::Shadow::open(&self.data, &self.tree.root).ok();
         }
         self.shadow.clone()
     }
@@ -1101,10 +1284,7 @@ impl App {
             self.notice = "Este chat todavía no tiene cambios del agente para revisar".into();
             return;
         };
-        if self.shadow.is_none() {
-            self.shadow = crate::checkpoint::Shadow::open(&crate::persist::data_dir(), &self.tree.root).ok();
-        }
-        let Some(shadow) = self.shadow.clone() else {
+        let Some(shadow) = self.shadow_for(id) else {
             self.notice = "No se pudo abrir los puntos de restauración (¿está git instalado?)".into();
             return;
         };
@@ -1133,6 +1313,11 @@ impl App {
             KeyCode::Char('r') if !shift => r.reject_file(),
             KeyCode::Char('x') => r.reject_hunk(),
             KeyCode::Char('A') => r.accept_all(),
+            KeyCode::Char('T') => {
+                let id = r.chat_id;
+                self.review = None;
+                return self.bring_worktree(id);
+            }
             KeyCode::Char('R') => r.reject_all(),
             KeyCode::Enter | KeyCode::Char('e') => {
                 let path = r.current().map(|f| self.tree.root.join(&f.change.path));
@@ -1570,7 +1755,7 @@ impl App {
             g.scroll = (g.scroll as isize - delta as isize).max(0) as usize;
             return;
         }
-        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() {
+        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() || self.parallel.is_some() {
             return;
         }
         let panel = self
@@ -1604,7 +1789,7 @@ impl App {
 
     /// Clic izquierdo: enfoca el panel, cambia de chat o abre el menú de nuevo chat.
     pub fn on_click(&mut self, x: u16, y: u16) {
-        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() {
+        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() || self.parallel.is_some() {
             return;
         }
         if self.editor_click(x, y, false) {
@@ -1669,6 +1854,7 @@ impl App {
     }
 
     fn close_chat(&mut self, id: i64) {
+        let worktree = self.worktree_of(id);
         self.stash_draft();
         self.chats.retain(|c| c.id != id);
         if self.open_chat == Some(id) {
@@ -1678,6 +1864,9 @@ impl App {
         }
         if let Some(pos) = self.chat_jobs.iter().position(|j| j.chat_id == id) {
             self.chat_jobs.remove(pos).cancel();
+        }
+        if let Some(w) = worktree {
+            crate::parallel::remove(&w);
         }
         if let Some(st) = &self.store {
             st.chat_close(id);
@@ -1773,6 +1962,11 @@ impl App {
 
         if self.git.is_some() {
             self.git_key(key);
+            return;
+        }
+
+        if self.parallel.is_some() {
+            self.parallel_key(key);
             return;
         }
 
@@ -2298,6 +2492,7 @@ impl App {
             KeyCode::Char('o') => self.open_repo_picker(),
             KeyCode::Char('f') => self.open_project_search(),
             KeyCode::Char('g') => self.open_git(),
+            KeyCode::Char('a') => self.open_parallel(),
             KeyCode::Char('e') => self.next_diag(1),
             KeyCode::Char('E') => self.next_diag(-1),
             _ => return false,
@@ -2368,6 +2563,7 @@ impl App {
                 self.agent_pick = (self.agent_pick + 1) % n;
             }
             KeyCode::Enter => self.activate_row(self.agent_pick),
+            KeyCode::Char('p') => self.open_parallel(),
             KeyCode::Char(c @ '1'..='9') => {
                 let i = c as usize - '1' as usize;
                 if i < PRESETS.len() {
@@ -2856,6 +3052,58 @@ mod tests {
         }
         assert!(app.picker.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_task_to_two_agents_in_isolated_copies() {
+        use std::process::Command;
+        let base = tmp("paralelo-wt");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "P"]);
+        run(&["config", "user.email", "p@e.com"]);
+        std::fs::write(repo.join("a.txt"), "uno\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "inicio"]);
+        let repo = std::fs::canonicalize(&repo).unwrap();
+
+        let mut app = App::new(repo.clone(), None, None, false);
+        app.data = base.join("datos");
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+        let p = app.parallel.as_mut().expect("Alt+A abre la ventana");
+        // En el entorno de prueba se marcan dos agentes como instalados.
+        p.agents = vec![("junie", true, true), ("codex", true, true), ("claude", false, false)];
+        for c in "agrega dos".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.parallel.is_none(), "{:?}", app.parallel.as_ref().map(|p| p.note.clone()));
+        assert_eq!(app.chats.len(), 2);
+        let ids: Vec<i64> = app.chats.iter().map(|c| c.id).collect();
+        let w: Vec<_> = ids.iter().map(|id| app.worktree_of(*id).unwrap()).collect();
+        assert_ne!(w[0].dir, w[1].dir, "cada agente en su copia");
+        assert!(w[0].dir.join("a.txt").exists());
+
+        let t0 = Instant::now();
+        while app.chat_busy() {
+            app.poll_chat();
+            assert!(t0.elapsed() < Duration::from_secs(5));
+        }
+        assert!(app.chats.iter().all(|c| c.messages.iter().any(|m| m.body == "eco:agrega dos")));
+
+        // El «agente 1» cambió su copia; el repo sigue igual hasta traerlo.
+        std::fs::write(w[0].dir.join("a.txt"), "uno\ndos\n").unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "uno\n");
+        app.bring_worktree(ids[0]);
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "uno\ndos\n", "{}", app.notice);
+
+        // Cerrar el chat borra su copia.
+        app.close_chat(ids[1]);
+        assert!(!w[1].wt.exists());
+        app.close_chat(ids[0]);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -54,6 +54,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.git.is_some() {
         draw_git(frame, frame.area(), app, t);
     }
+    if app.parallel.is_some() {
+        draw_parallel(frame, frame.area(), app, t);
+    }
     if app.show_help {
         draw_help_modal(frame, frame.area(), t);
     }
@@ -546,6 +549,14 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
             push_changes(&mut lines, &m.body, t, width);
             continue;
         }
+        if m.role == "worktree" {
+            lines.push(Line::from(Span::styled(
+                " ⇉ Trabaja en una copia aislada del repo. Ctrl+D revisa; T en la revisión trae sus cambios al repo.",
+                t.muted(),
+            )));
+            lines.push(Line::from(""));
+            continue;
+        }
         let (who, style) = match m.role.as_str() {
             "user" => ("Tú", t.title_active()),
             "error" => ("Error", Style::default().fg(t.warn).bg(t.bg)),
@@ -622,7 +633,7 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
         Paragraph::new(vec![Line::from(Span::styled(bar, t.muted())), second]).style(t.surface()),
         comp,
     );
-    let modal = app.show_help || app.launcher.is_some() || app.settings.is_some() || app.installer.is_some() || app.review.is_some() || app.picker.is_some() || app.psearch_open || app.git.is_some();
+    let modal = app.show_help || app.launcher.is_some() || app.settings.is_some() || app.installer.is_some() || app.review.is_some() || app.picker.is_some() || app.psearch_open || app.git.is_some() || app.parallel.is_some();
     if active && !app.composer.is_empty() && !modal {
         let col = 3 + shown.chars().count() as u16;
         let x = comp.x.saturating_add(col.min(comp.width.saturating_sub(1)));
@@ -766,6 +777,52 @@ fn diff_lines(d: &crate::checkpoint::FileDiff, width: usize, t: &Theme) -> Vec<L
         }
     }
     out
+}
+
+/// Ventana «mismo encargo a varios agentes» (Alt+A).
+fn draw_parallel(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
+    let Some(p) = app.parallel.as_ref() else { return };
+    let w = area.width.saturating_sub(4).min(90).max(30);
+    let h = (p.agents.len() as u16 + 11).min(area.height);
+    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height.saturating_sub(h)) / 3, w, h);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(Line::from(Span::styled(" Mismo encargo a varios agentes ", t.title_active())))
+        .borders(Borders::ALL)
+        .border_style(t.border_active())
+        .style(t.surface())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Cada agente trabaja en su propia copia del repo, sin pisarse. Luego revisas cada uno (Ctrl+D) y traes el que te convenza (T).",
+            t.muted(),
+        )),
+        Line::from(""),
+    ];
+    for (i, (cmd, installed, on)) in p.agents.iter().enumerate() {
+        let name = crate::agents::PRESETS.iter().find(|x| x.command == *cmd).map_or(*cmd, |x| x.name);
+        let row = if i == p.sel { t.selected() } else { t.body() };
+        let check = if *on { "[x]" } else { "[ ]" };
+        let tail = if *installed { "" } else { "  (no instalado)" };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{} {check} {name}", if i == p.sel { "›" } else { " " }), if *installed { row } else { t.muted() }),
+            Span::styled(tail, t.muted()),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("Encargo:", t.title_active())));
+    lines.push(Line::from(vec![Span::styled(" › ", t.title_active()), Span::styled(p.text.clone(), t.body())]));
+    lines.push(Line::from(""));
+    let note = if p.note.is_empty() { "↑↓ elegir · Tab marcar · escribe el encargo · Enter lanzar · Esc cancelar".to_string() } else { p.note.clone() };
+    lines.push(Line::from(Span::styled(note, if p.note.is_empty() { t.muted() } else { Style::default().fg(t.warn).bg(t.bg) })));
+    let input_row = inner.y + 2 + p.agents.len() as u16 + 2;
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).style(t.surface()), inner);
+    let x = inner.x + 3 + p.text.chars().count().min(inner.width.saturating_sub(4) as usize) as u16;
+    if input_row < inner.y + inner.height {
+        frame.set_cursor_position(Position::new(x, input_row + 1));
+    }
 }
 
 /// Panel de git (Alt+G): archivos cambiados, diff, preparar y commit.
@@ -1021,7 +1078,11 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
     } else {
         r.note.clone()
     };
-    let keys = "↑↓ archivo · Tab bloque · a acepta · r rechaza archivo · x rechaza bloque · A/R todo · Enter abre · Esc";
+    let keys = if app.worktree_of(r.chat_id).is_some() {
+        "↑↓ archivo · Tab bloque · a/r/x en la copia · T TRAER todo al repo · Enter abre · Esc"
+    } else {
+        "↑↓ archivo · Tab bloque · a acepta · r rechaza archivo · x rechaza bloque · A/R todo · Enter abre · Esc"
+    };
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(note, if r.confirm_all { Style::default().fg(t.warn).bg(t.bg) } else { t.title_active() })),
@@ -1772,6 +1833,8 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from("  Enter         envía el mensaje. Esc vuelve a la lista."),
         Line::from("  @             mencionar un archivo: su contenido va con el mensaje"),
         Line::from("  Varios chats pueden responder a la vez (● en la lista)."),
+        Line::from("  Alt+A (o p en la lista)  mismo encargo a varios agentes, cada uno"),
+        Line::from("                en su copia del repo; T en su revisión lo trae al repo"),
         Line::from("  Rueda ↑↓      historial · Inicio/Fin primero/último"),
         Line::from("  Ctrl+D        revisar lo que cambió el agente: aceptar o"),
         Line::from("                rechazar por archivo o bloque, o deshacer el turno"),
