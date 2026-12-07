@@ -738,6 +738,17 @@ impl App {
         for job in &self.chat_jobs {
             job.cancel();
         }
+        // Lo que alcanzó a escribir el agente queda guardado, con la nota.
+        if let Some(store) = &self.store {
+            for job in &self.chat_jobs {
+                let mut body = job.text.trim_end().to_owned();
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str("(Respuesta interrumpida: se cerró la app. Ctrl+R la reintenta.)");
+                store.chat_message(job.chat_id, "error", &body);
+            }
+        }
         let Some(store) = self.store.clone() else { return };
         if self.quit_discard {
             // Se eligió salir sin guardar: no se conserva el borrador.
@@ -1041,17 +1052,27 @@ impl App {
         let Some(id) = self.open_chat else { return };
         if let Some(asking) = self.job(id).map(|j| !j.questions.is_empty()) {
             if asking {
-                let choice = self.composer.trim().strip_prefix('/').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
-                let sent = match (choice, self.job_mut(id)) {
-                    (Some(index), Some(job)) => job.choose(index),
+                // Un número (con o sin /) elige esa opción; otro texto es la respuesta escrita.
+                let typed = self.composer.trim().to_owned();
+                let n = typed.strip_prefix('/').unwrap_or(&typed).parse::<usize>().ok();
+                let (count, takes_text) = self
+                    .job(id)
+                    .and_then(|j| j.questions.front())
+                    .map(|q| (q.choices.len(), q.takes_text()))
+                    .unwrap_or((0, false));
+                let sent = match (n, self.job_mut(id)) {
+                    (Some(n), Some(job)) if n >= 1 && n <= count => job.choose(n - 1),
+                    (_, Some(job)) if takes_text && !typed.is_empty() => job.answer_text(&typed),
                     _ => false,
                 };
                 if sent {
                     self.composer.clear();
                     self.touch_composer();
                     self.notice = "Respuesta enviada al agente".into();
+                } else if takes_text {
+                    self.notice = "Escribe tu respuesta (o el número de una opción) y pulsa Enter".into();
                 } else {
-                    self.notice = "Escribe la opción mostrada, por ejemplo /1, y pulsa Enter".into();
+                    self.notice = format!("Escribe el número de una opción (1 a {count}) y pulsa Enter");
                 }
             } else {
                 self.notice = "espera a que termine la respuesta".into();
@@ -1062,37 +1083,85 @@ impl App {
         if text.is_empty() {
             return;
         }
+        self.start_turn(id, text, true);
+    }
+
+    /// El último mensaje del chat es tuyo y no tiene respuesta (se cerró la app o la PC).
+    pub fn unanswered(&self, id: i64) -> bool {
+        self.job(id).is_none()
+            && self
+                .chats
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.messages.iter().rev().find(|m| m.role != "usage"))
+                .is_some_and(|m| m.role == "user")
+    }
+
+    /// Ctrl+R: vuelve a enviar el último mensaje sin respuesta (o el último mensaje).
+    fn retry_last(&mut self) {
+        let Some(id) = self.open_chat else { return };
+        if self.job(id).is_some() {
+            self.notice = "Este chat todavía está respondiendo".into();
+            return;
+        }
+        let last = self
+            .chats
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.messages.iter().rev().find(|m| m.role == "user"))
+            .map(|m| m.body.clone());
+        match last {
+            Some(text) => {
+                let record = !self.unanswered(id);
+                self.start_turn(id, text, record);
+            }
+            None => self.notice = "No hay un mensaje para reintentar".into(),
+        }
+    }
+
+    /// Envía `text` al agente del chat. `record` = guardarlo como mensaje nuevo (false
+    /// al reintentar uno que ya está en el historial sin respuesta).
+    fn start_turn(&mut self, id: i64, text: String, record: bool) {
         let Some(idx) = self.chats.iter().position(|c| c.id == id) else { return };
         let agent = self.chats[idx].agent.clone();
         let session = self.chats[idx].cli_session.clone();
-        let prior: Vec<(String, String)> = self.chats[idx]
+        let mut prior: Vec<(String, String)> = self.chats[idx]
             .messages
             .iter()
             .map(|m| (m.role.clone(), m.body.clone()))
             .collect();
+        if !record {
+            if let Some(pos) = prior.iter().rposition(|(r, _)| r == "user") {
+                prior.remove(pos);
+            }
+        }
         let mut with_files = crate::chat::attach_mentions(&self.tree.root, &text);
         // Primer mensaje del chat: van las reglas del proyecto (ZK.md), si las hay.
         if session.is_none() && !prior.iter().any(|(role, _)| role == "user") {
             with_files = crate::rules::with_rules(&self.tree.root, &with_files);
         }
         let prompt = crate::chat::compose_prompt(&prior, &with_files, session.is_some());
-        self.chats[idx].messages.push(crate::persist::StoredMsg {
-            role: "user".into(),
-            body: text.clone(),
-        });
         let preset = PRESETS.iter().find(|p| p.command == agent).map(|p| p.name);
-        if self.chats[idx].messages.len() == 1 || preset == Some(self.chats[idx].title.as_str()) {
-            self.chats[idx].title = text.chars().take(42).collect::<String>().replace('\n', " ");
+        if record {
+            self.chats[idx].messages.push(crate::persist::StoredMsg {
+                role: "user".into(),
+                body: text.clone(),
+            });
+            if self.chats[idx].messages.len() == 1 || preset == Some(self.chats[idx].title.as_str()) {
+                self.chats[idx].title = text.chars().take(42).collect::<String>().replace('\n', " ");
+            }
+            self.composer.clear();
+            self.chats[idx].draft.clear();
+            self.draft_saved.clear();
+            self.composer_dirty_at = None;
         }
         let title = self.chats[idx].title.clone();
-        self.composer.clear();
-        self.chats[idx].draft.clear();
-        self.draft_saved.clear();
-        self.composer_dirty_at = None;
         self.chat_scroll = 0;
         if let Some(st) = &self.store {
-            st.upsert_chat(id, &agent, &title, session.as_deref(), "");
-            st.chat_message(id, "user", &text);
+            st.upsert_chat(id, &agent, &title, session.as_deref(), &self.chats[idx].draft);
+            if record {
+                st.chat_message(id, "user", &text);
+            }
             st.flush();
         }
         let (cwd, shadow) = match self.worktree_of(id) {
@@ -2807,6 +2876,10 @@ impl App {
             self.open_review();
             return;
         }
+        if ctrl && key.code == KeyCode::Char('r') {
+            self.retry_last();
+            return;
+        }
         if ctrl && matches!(key.code, KeyCode::Char('c')) {
             if let Some(job) = self.open_chat.and_then(|id| self.job(id)) {
                 job.cancel();
@@ -3302,6 +3375,40 @@ mod tests {
         assert!(!w[1].wt.exists());
         app.close_chat(ids[0]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unanswered_message_is_flagged_and_ctrl_r_retries_without_duplicating() {
+        let dir = tmp("reintento");
+        let mut app = App::new(dir.clone(), None, None, false);
+        app.chats.push(StoredChat {
+            id: 5,
+            agent: "codex".into(),
+            title: "galería".into(),
+            cli_session: None,
+            draft: String::new(),
+            messages: vec![crate::persist::StoredMsg { role: "user".into(), body: "arregla la galería".into() }],
+        });
+        app.open_chat = Some(5);
+        app.focus(Panel::Agents);
+        assert!(app.unanswered(5));
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 20)).unwrap();
+        t.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let screen: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Esta respuesta no") && screen.contains("Ctrl+R"), "{screen}");
+
+        app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(app.chat_busy());
+        let t0 = Instant::now();
+        while app.chat_busy() {
+            app.poll_chat();
+            assert!(t0.elapsed() < Duration::from_secs(5));
+        }
+        let roles: Vec<&str> = app.chats[0].messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant"], "sin duplicar el mensaje");
+        assert_eq!(app.chats[0].messages[1].body, "eco:arregla la galería");
+        assert!(!app.unanswered(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

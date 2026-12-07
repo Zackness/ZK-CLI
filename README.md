@@ -99,7 +99,7 @@ Archivos cambiados con su diff, preparar (Espacio), preparar todo (a), commit (c
 
 ## Agentes de IA
 
-F7 abre un chat con **Junie, Codex, Claude Code o Gemini CLI**. Cada uno corre por debajo y zk-terminal muestra su respuesta en vivo, sus pasos (`● cargo check`) y sus pedidos de permiso (responde con `/1`, `/2`…).
+F7 abre un chat con **Junie, Codex, Claude Code o Gemini CLI**. Cada uno corre por debajo y zk-terminal muestra su respuesta en vivo, sus pasos (`● cargo check`) y sus pedidos de permiso y sus preguntas: respondes con el número de la opción o escribiendo la respuesta cuando el agente pide texto. Si una respuesta no llegó (se cerró la app o la PC), **Ctrl+R** la vuelve a pedir.
 
 - **`@archivo`** en el mensaje abre el buscador; el contenido del archivo viaja con el mensaje.
 - **Varios chats responden a la vez**: Junie con el backend y Codex con el frontend, cada uno en su chat (● en la lista).

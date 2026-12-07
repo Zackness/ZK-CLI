@@ -68,15 +68,44 @@ pub struct TurnResult {
     pub checkpoint: Option<(String, String)>,
     pub usage: Usage,
 }
+/// Marca dentro de una respuesta que se reemplaza por lo que escribe el usuario.
+pub const TEXT_SLOT: &str = "\u{1}zk-texto\u{1}";
+
+/// Copia de `v` con cada TEXT_SLOT reemplazado por `text`.
+pub fn fill_text(v: &Value, text: &str) -> Value {
+    match v {
+        Value::String(s) if s == TEXT_SLOT => Value::String(text.to_owned()),
+        Value::Array(a) => Value::Array(a.iter().map(|x| fill_text(x, text)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), fill_text(x, text))).collect()),
+        other => other.clone(),
+    }
+}
+
+#[derive(Default)]
 pub struct Choice {
     pub label: String,
     pub response: Value,
     pub open_url: Option<String>,
+    /// Esta opción toma lo que el usuario escribe (respuesta libre).
+    pub text: bool,
 }
+#[derive(Default)]
 pub struct Question {
     pub id: Value,
+    /// Qué pide, en una línea: «Codex quiere ejecutar un comando».
+    pub header: String,
+    /// Detalle (comando, archivos, motivo, la pregunta…).
     pub title: String,
     pub choices: Vec<Choice>,
+    /// La respuesta escrita no se muestra (contraseñas, claves).
+    pub secret: bool,
+}
+
+impl Question {
+    /// ¿Acepta una respuesta escrita además de las opciones?
+    pub fn takes_text(&self) -> bool {
+        self.choices.iter().any(|c| c.text)
+    }
 }
 
 pub enum Event {
@@ -87,7 +116,7 @@ pub enum Event {
     Resolved(Value),
     Done(TurnResult),
 }
-pub(super) enum Wire {
+pub enum Wire {
     Line(String),
     Diagnostic(String),
     End,
@@ -183,6 +212,25 @@ impl Running {
             Wire::Reply(choice.response.clone())
         };
         if self.tx.send(event).is_err() {
+            return false;
+        }
+        self.questions.pop_front();
+        true
+    }
+
+    /// Turno falso para tests de interfaz.
+    #[cfg(test)]
+    pub fn for_test(chat_id: i64, tx: Sender<Wire>, rx: Receiver<Event>) -> Self {
+        Self { chat_id, text: String::new(), status: String::new(), access: vec![], questions: VecDeque::new(), tx, rx }
+    }
+
+    /// Responde la pregunta con texto libre (si la pregunta lo admite).
+    pub fn answer_text(&mut self, text: &str) -> bool {
+        let Some(choice) = self.questions.front().and_then(|q| q.choices.iter().find(|c| c.text)) else {
+            return false;
+        };
+        let reply = fill_text(&choice.response, text);
+        if self.tx.send(Wire::Reply(reply)).is_err() {
             return false;
         }
         self.questions.pop_front();
@@ -336,7 +384,11 @@ fn execute(
                             state.auth_notice(&s);
                         }
                     }
-                    Wire::Reply(v) => send(v)?,
+                    Wire::Reply(v) => {
+                        for out in state.on_reply(v) {
+                            send(out)?
+                        }
+                    }
                     Wire::Line(s) => {
                         if let Ok(v) = serde_json::from_str(&s) {
                             for reply in state.receive(&v)? {

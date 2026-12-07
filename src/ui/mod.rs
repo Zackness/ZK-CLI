@@ -586,8 +586,18 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
         push_wrapped(&mut lines, &m.body, t.body(), width);
         lines.push(Line::from(""));
     }
+    if app.unanswered(id) {
+        push_wrapped(
+            &mut lines,
+            "⚠ Esta respuesta no llegó: se cerró la app o la PC antes de terminar. Ctrl+R la vuelve a pedir.",
+            Style::default().fg(t.warn).bg(t.bg),
+            width,
+        );
+        lines.push(Line::from(""));
+    }
     let job = app.job(id);
     let awaiting = job.is_some_and(|j| !j.questions.is_empty());
+    let secret = job.and_then(|j| j.questions.front()).is_some_and(|q| q.secret);
     if let Some(j) = job {
         lines.push(Line::from(Span::styled(format!(" {agent}"), t.title_active())));
         push_wrapped(&mut lines, &j.text, t.body(), width);
@@ -596,11 +606,7 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
             push_wrapped(&mut lines, message, t.title_active(), width);
         }
         if let Some(q) = j.questions.front() {
-            lines.push(Line::from(Span::styled(" Autorización pendiente", t.title_active())));
-            push_wrapped(&mut lines, &q.title, t.body(), width);
-            for (index, choice) in q.choices.iter().enumerate() {
-                push_wrapped(&mut lines, &format!("/{}  {}", index+1, choice.label), t.body(), width);
-            }
+            push_question(&mut lines, q, t, width);
         } else {
             lines.push(Line::from(Span::styled("  Respondiendo… · Ctrl+C cancela", t.muted())));
         }
@@ -635,14 +641,18 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
         composer_h,
     );
     let bar = "─".repeat(body.width as usize);
-    let shown = tail_chars(&app.composer, body.width.saturating_sub(4) as usize);
+    let shown = if secret {
+        "•".repeat(app.composer.chars().count().min(body.width.saturating_sub(4) as usize))
+    } else {
+        tail_chars(&app.composer, body.width.saturating_sub(4) as usize)
+    };
     let second = if app.chat_scroll > 0 && app.composer.is_empty() {
         Line::from(Span::styled(
             format!("  ↑ {} líneas arriba · Fin baja", app.chat_scroll.min(9999)),
             t.title_active(),
         ))
     } else if app.composer.is_empty() {
-        Line::from(Span::styled(if awaiting { "  /n + Enter para responder · Ctrl+C cancela" } else { "  Enter envía · rueda/↑↓ historial · Ctrl+O terminal · Esc lista" }, t.muted()))
+        Line::from(Span::styled(if awaiting { "  ? Responde arriba · Ctrl+C cancela" } else { "  Enter envía · rueda/↑↓ historial · Ctrl+O terminal · Esc lista" }, t.muted()))
     } else {
         Line::from(vec![
             Span::styled(" › ", t.title_active()),
@@ -1116,6 +1126,49 @@ fn draw_review(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
     );
 }
 
+/// Pregunta del agente como tarjeta: qué pide, el detalle y las opciones numeradas.
+fn push_question(lines: &mut Vec<Line>, q: &crate::chat::Question, t: &Theme, width: usize) {
+    let warn = Style::default().fg(t.warn).bg(t.bg).add_modifier(Modifier::BOLD);
+    let bar = Style::default().fg(t.warn).bg(t.bg);
+    let inner = width.saturating_sub(3).max(8);
+    lines.push(Line::from(""));
+    let header = if q.header.is_empty() { "El agente necesita tu respuesta".to_string() } else { q.header.clone() };
+    for (i, part) in wrap_words(&format!("? {header}"), inner.saturating_sub(1)).into_iter().enumerate() {
+        let lead = if i == 0 { " ┌ " } else { " │ " };
+        lines.push(Line::from(vec![Span::styled(lead, bar), Span::styled(part, warn)]));
+    }
+    let mut body: Vec<Line> = vec![];
+    push_wrapped(&mut body, &q.title, t.body(), inner);
+    for l in body {
+        let mut spans = vec![Span::styled(" │", bar)];
+        spans.extend(l.spans);
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(Span::styled(" │", bar)));
+    let key = Style::default().fg(t.accent).bg(t.bg).add_modifier(Modifier::BOLD);
+    for (i, c) in q.choices.iter().enumerate() {
+        let mut opt: Vec<Line> = vec![];
+        push_wrapped(&mut opt, &c.label, t.body(), inner.saturating_sub(4));
+        for (k, l) in opt.into_iter().enumerate() {
+            let num = if k == 0 { format!(" {:>2} ", i + 1) } else { "    ".into() };
+            let mut spans = vec![Span::styled(" │", bar), Span::styled(num, key)];
+            spans.extend(l.spans);
+            lines.push(Line::from(spans));
+        }
+    }
+    let how = if q.takes_text() {
+        "Escribe tu respuesta abajo y Enter · o el número de una opción"
+    } else {
+        "Escribe el número de la opción abajo y Enter"
+    };
+    let parts = wrap_words(how, inner.saturating_sub(1));
+    let last = parts.len() - 1;
+    for (i, part) in parts.into_iter().enumerate() {
+        let lead = if i == last { " └ " } else { " │ " };
+        lines.push(Line::from(vec![Span::styled(lead, bar), Span::styled(part, t.muted())]));
+    }
+}
+
 fn push_wrapped(lines: &mut Vec<Line>, text: &str, style: Style, width: usize) {
     let width = width.max(1);
     for para in text.split('\n') {
@@ -1123,15 +1176,51 @@ fn push_wrapped(lines: &mut Vec<Line>, text: &str, style: Style, width: usize) {
             lines.push(Line::from(""));
             continue;
         }
-        let chars: Vec<char> = para.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            let end = (i + width).min(chars.len());
-            let piece: String = chars[i..end].iter().collect();
+        for piece in wrap_words(para, width) {
             lines.push(Line::from(Span::styled(format!("  {piece}"), style)));
-            i = end;
         }
     }
+}
+
+/// Parte un párrafo en líneas de `width` caracteres sin cortar palabras (salvo las
+/// que solas no caben, como una URL larga).
+pub fn wrap_words(para: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut cur_len = 0;
+    // Conserva la sangría inicial del párrafo (listas, código).
+    let indent: String = para.chars().take_while(|c| *c == ' ').collect();
+    for word in para.trim_start_matches(' ').split(' ') {
+        let wlen = word.chars().count();
+        let sep = if cur_len == 0 { 0 } else { 1 };
+        if cur_len > 0 && cur_len + sep + wlen > width {
+            out.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+        if cur_len == 0 && out.is_empty() && !indent.is_empty() && indent.len() < width / 2 {
+            cur.push_str(&indent);
+            cur_len = indent.chars().count();
+        }
+        if cur_len > 0 && !cur.ends_with(' ') {
+            cur.push(' ');
+            cur_len += 1;
+        }
+        // Palabra más larga que la línea: se corta a la fuerza.
+        let mut rest: Vec<char> = word.chars().collect();
+        while cur_len + rest.len() > width && !rest.is_empty() {
+            let take = width.saturating_sub(cur_len).max(1).min(rest.len());
+            cur.extend(rest.drain(..take));
+            out.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+        cur_len += rest.len();
+        cur.extend(rest);
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn tail_chars(s: &str, n: usize) -> String {
@@ -1984,7 +2073,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ("Agentes", &[
         ("Enter", "envía el mensaje · Esc vuelve a la lista de chats"),
         ("@", "mencionar un archivo: su contenido va con el mensaje"),
-        ("/1, /2…", "responder cuando el agente pide permiso"),
+        ("1, 2…", "responder cuando el agente pide permiso o pregunta; si acepta texto, escríbelo"),
+        ("Ctrl+R", "reintentar el último mensaje (por ejemplo, si la respuesta no llegó)"),
         ("Ctrl+D", "revisar lo que cambió el agente: aceptar o rechazar por archivo o bloque; R R deshace el turno"),
         ("Alt+A", "mismo encargo a varios agentes, cada uno en su copia del repo; T trae el que elijas"),
         ("Ctrl+C", "cancelar la respuesta"),
@@ -2553,6 +2643,24 @@ mod tests {
         show("panel de chats", &mut app);
         app.focus(Panel::Terminal);
         show("terminal", &mut app);
+
+        // Chat con una pregunta de Codex en curso.
+        let (events, rx) = std::sync::mpsc::channel();
+        let (tx, _wire) = std::sync::mpsc::channel();
+        app.chats.push(crate::persist::StoredChat { id: 77, agent: "codex".into(), title: "galería".into(), cli_session: None, draft: String::new(), messages: vec![crate::persist::StoredMsg { role: "user".into(), body: "ok esta pasando algo que esta mal, y es que la galeria que agregamos para el proyecto se ve negra y no combina con el resto de la web".into() }] });
+        app.chat_jobs.push(crate::chat::Running::for_test(77, tx, rx));
+        events.send(crate::chat::Event::Delta("Voy a revisar la galería.".into())).unwrap();
+        events.send(crate::chat::Event::Question(crate::chat::Question {
+            id: serde_json::json!(1),
+            header: "Codex quiere ejecutar un comando".into(),
+            title: "/bin/bash -lc 'npm run build'\nen /home/zackness/restructure-startupven\nMotivo: necesito compilar para revisar la galería".into(),
+            choices: ["Permitir una vez", "Permitir siempre en esta sesión", "No permitir (el agente sigue)", "No permitir y detener el turno"].iter().map(|l| crate::chat::Choice { label: l.to_string(), ..Default::default() }).collect(),
+            ..Default::default()
+        })).unwrap();
+        app.poll_chat();
+        app.open_chat = Some(77);
+        app.focus(Panel::Agents);
+        show("pregunta de codex", &mut app);
     }
 
     #[test]
@@ -2648,6 +2756,18 @@ mod tests {
         let found = (0..24u16).any(|y| (0..120u16).any(|x| buf[(x, y)].bg == accent && buf[(x, y)].symbol() == "a"));
         assert!(found, "la fila elegida de Archivos tiene fondo de acento");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chat_text_wraps_between_words() {
+        let text = "ok esta pasando algo que esta mal, y es que la galeria que agregamos para el proyecto se ve negra";
+        let lines = wrap_words(text, 30);
+        assert!(lines.iter().all(|l| l.chars().count() <= 30), "{lines:?}");
+        assert_eq!(lines.join(" "), text, "no se pierde ni se parte ninguna palabra");
+        assert_eq!(wrap_words("  - item con sangría que sigue y sigue", 16)[0], "  - item con");
+        let url = "https://example.com/una/ruta/muy/larga/que/no/cabe";
+        assert!(wrap_words(url, 20).iter().all(|l| l.chars().count() <= 20));
+        assert_eq!(wrap_words("", 10), vec![String::new()]);
     }
 
     #[test]

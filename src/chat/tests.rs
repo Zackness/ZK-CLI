@@ -79,10 +79,9 @@ fn codex_stream_and_final_snapshot_are_not_duplicated() {
         panic!("missing command")
     };
     assert!(q.title.contains("cargo check"));
-    assert_eq!(
-        q.choices.last().unwrap().response["result"]["decision"],
-        "decline"
-    );
+    assert_eq!(q.header, "Codex quiere ejecutar un comando");
+    let decisions: Vec<_> = q.choices.iter().map(|c| c.response["result"]["decision"].clone()).collect();
+    assert_eq!(decisions, vec![json!("accept"), json!("acceptForSession"), json!("decline"), json!("cancel")]);
     e.receive(&json!({"method":"turn/completed","params":{"turn":{"status":"completed"}}}))
         .unwrap();
     assert!(e.finished);
@@ -231,8 +230,9 @@ fn visible_chat_displays_live_text_and_requires_a_numbered_reply() {
             choices: vec![Choice {
                 label: "Permitir una vez".into(),
                 response: json!({"id":11,"result":"yes"}),
-                open_url: None,
+                ..Default::default()
             }],
+            ..Default::default()
         }))
         .unwrap();
     assert!(app.poll_chat());
@@ -247,9 +247,10 @@ fn visible_chat_displays_live_text_and_requires_a_numbered_reply() {
         .collect::<String>();
     for part in [
         "Revisando el proyecto",
-        "Autorización pendiente",
+        "? El agente necesita tu respuesta",
         "Ejecutar cargo check",
-        "/1  Permitir una vez",
+        "1   Permitir una vez",
+        "Escribe el número de la opción",
     ] {
         assert!(screen.contains(part), "{part} missing from {screen}");
     }
@@ -345,7 +346,7 @@ fn live_turn() {
             println!("{:6.2}s ESTADO {:?}", t0.elapsed().as_secs_f32(), status.chars().take(120).collect::<String>());
         }
         if let Some(q) = job.questions.front() {
-            println!("PREGUNTA {:?} {:?}", q.title, q.choices.iter().map(|c| &c.label).collect::<Vec<_>>());
+            println!("PREGUNTA [{}] {:?} {:?} texto={}", q.header, q.title, q.choices.iter().map(|c| &c.label).collect::<Vec<_>>(), q.takes_text());
             assert!(job.choose(0));
         }
         match poll {
@@ -403,4 +404,88 @@ fn usage_is_read_from_each_protocol_and_summed() {
     assert_eq!(total, Usage { input: 1107, output: 208, cost: Some(0.75) });
     assert_eq!(total.label(), "1.3 k tokens · $0.75");
     assert_eq!(Usage { input: 12, output: 3, cost: Some(0.0) }.label(), "15 tokens");
+}
+
+#[test]
+fn codex_user_input_questions_are_answered_with_options_or_text() {
+    let (tx, rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Codex, Path::new("/tmp"), "x", None, &tx);
+    let req = json!({"id":40,"method":"item/tool/requestUserInput","params":{
+        "isBlocking":true,"itemId":"i","threadId":"t","turnId":"u",
+        "questions":[
+            {"id":"color","header":"Estilo","question":"¿Qué fondo uso?","options":[{"label":"Claro","description":"blanco"},{"label":"Oscuro","description":"negro"}],"isOther":true},
+            {"id":"clave","header":"Acceso","question":"Pega tu token","isSecret":true}
+        ]}});
+    assert!(e.receive(&req).unwrap().is_empty());
+    let Event::Question(q1) = rx.try_recv().unwrap() else { panic!() };
+    assert_eq!(q1.header, "Estilo (1 de 2)");
+    assert!(q1.title.contains("¿Qué fondo uso?"));
+    assert_eq!(q1.choices[0].label, "Claro — blanco");
+    assert!(q1.takes_text(), "isOther permite escribir");
+    // Elige «Oscuro» (opción 2).
+    assert!(e.on_reply(q1.choices[1].response.clone()).is_empty());
+    let Event::Question(q2) = rx.try_recv().unwrap() else { panic!() };
+    assert!(q2.secret && q2.takes_text());
+    // Responde con texto escrito.
+    let typed = fill_text(&q2.choices.iter().find(|c| c.text).unwrap().response, "abc123");
+    let out = e.on_reply(typed);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0]["id"], 40);
+    assert_eq!(out[0]["result"]["answers"]["color"]["answers"][0], "Oscuro");
+    assert_eq!(out[0]["result"]["answers"]["clave"]["answers"][0], "abc123");
+}
+
+#[test]
+fn mcp_form_elicitation_asks_each_field_and_types_values() {
+    let (tx, rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Codex, Path::new("/tmp"), "x", None, &tx);
+    let req = json!({"id":41,"method":"mcpServer/elicitation/request","params":{
+        "serverName":"stvn-work","threadId":"t","mode":"form","message":"Datos de la tarea",
+        "requestedSchema":{"type":"object","required":["titulo"],"properties":{
+            "titulo":{"type":"string","title":"Título"},
+            "horas":{"type":"number","title":"Horas"},
+            "urgente":{"type":"boolean","title":"¿Urgente?"},
+            "estado":{"type":"string","enum":["todo","doing"],"enumNames":["Por hacer","En curso"]}
+        }}}});
+    e.receive(&req).unwrap();
+    let mut out = vec![];
+    for i in 0..4 {
+        let Event::Question(q) = rx.try_recv().unwrap() else { panic!() };
+        assert!(q.header.starts_with("stvn-work pide datos"));
+        if i == 0 {
+            assert!(q.title.contains("Título"), "el obligatorio va primero: {}", q.title);
+        }
+        let text = |t: &str| fill_text(&q.choices.iter().find(|c| c.text).unwrap().response, t);
+        let reply = if q.title.contains("Título") {
+            text("Revisar galería")
+        } else if q.title.contains("Horas") {
+            text("2,5")
+        } else if q.title.contains("Urgente") {
+            q.choices[0].response.clone() // Sí
+        } else {
+            q.choices[1].response.clone() // En curso
+        };
+        out = e.on_reply(reply);
+    }
+    let content = &out[0]["result"]["content"];
+    assert_eq!(out[0]["result"]["action"], "accept");
+    assert_eq!(content["titulo"], "Revisar galería");
+    assert_eq!(content["horas"], 2.5);
+    assert_eq!(content["urgente"], true);
+    assert_eq!(content["estado"], "doing");
+}
+
+#[test]
+fn legacy_codex_approvals_and_cancel_are_handled() {
+    let (tx, rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Codex, Path::new("/tmp"), "x", None, &tx);
+    e.receive(&json!({"id":50,"method":"execCommandApproval","params":{"callId":"c","conversationId":"t","cwd":"/tmp","command":["npm","run","build"],"parsedCmd":[]}})).unwrap();
+    let Event::Question(q) = rx.try_recv().unwrap() else { panic!() };
+    assert!(q.title.contains("npm run build"));
+    assert_eq!(q.choices[1].response["result"]["decision"], "approved_for_session");
+    // Cancelar un formulario responde «cancel».
+    e.receive(&json!({"id":51,"method":"mcpServer/elicitation/request","params":{"serverName":"s","threadId":"t","mode":"form","message":"m","requestedSchema":{"type":"object","properties":{"a":{"type":"string"}}}}})).unwrap();
+    let Event::Question(q) = rx.try_recv().unwrap() else { panic!() };
+    let out = e.on_reply(q.choices.last().unwrap().response.clone());
+    assert_eq!(out[0]["result"]["action"], "cancel");
 }
