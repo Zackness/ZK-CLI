@@ -5,6 +5,7 @@ mod checkpoint;
 mod clipboard;
 mod editor;
 mod finder;
+mod git;
 mod highlight;
 mod knowledge;
 mod persist;

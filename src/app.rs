@@ -157,6 +157,10 @@ pub struct App {
     close_armed: bool,
     /// Selector abierto: archivos (Ctrl+P) o repos (Alt+O).
     pub picker: Option<crate::finder::Picker>,
+    /// Panel de git abierto (Alt+G).
+    pub git: Option<crate::git::GitPanel>,
+    /// Rama actual del repo (None si no es un repo de git).
+    pub branch: Option<String>,
     /// Pregunta abierta en la barra de estado (nuevo archivo, renombrar, borrar).
     pub prompt: Option<FilePrompt>,
     /// Búsqueda en el proyecto (Alt+F). Se conserva al cerrarla.
@@ -306,6 +310,8 @@ impl App {
             vim,
             find: None,
             editor_text: (0, 0, 0, 0),
+            git: None,
+            branch: None,
             prompt: None,
             psearch: None,
             psearch_open: false,
@@ -388,6 +394,7 @@ impl App {
         if let Some(list) = saved_tabs {
             app.restore_tabs(&list);
         }
+        app.branch = crate::git::branch(&app.tree.root);
         app.pt.seen_sig = (app.editor.revision, app.editor.dirty);
         app
     }
@@ -593,6 +600,10 @@ impl App {
         // Disposición, archivo y cursor.
         if force || now.duration_since(self.pt.last_state) >= STATE_EVERY {
             self.pt.last_state = now;
+            if self.branch.is_some() {
+                // La rama puede cambiar desde la terminal o un agente.
+                self.branch = crate::git::branch(&self.tree.root);
+            }
             let state = self.ui_state();
             if state != self.pt.sent_state {
                 for (k, v) in &state {
@@ -1093,31 +1104,114 @@ impl App {
                 m.body = body;
             }
         }
+        let paths: Vec<PathBuf> = touched.iter().map(|t| self.tree.root.join(t)).collect();
+        if self.reload_files(&paths) {
+            if let Some(r) = self.review.as_mut() {
+                r.note.push_str(" · el editor tiene cambios sin guardar de ese archivo");
+            }
+        }
+    }
+
+    /// Recarga desde disco las pestañas de esos archivos (si no tienen cambios propios;
+    /// un archivo borrado se cierra). Devuelve true si el activo tenía cambios y no se tocó.
+    fn reload_files(&mut self, paths: &[PathBuf]) -> bool {
         let vim = self.vim;
+        let fresh_of = |e: &Editor| -> Option<Editor> {
+            let mut f = Editor::open(e.path.as_ref()?).ok()?;
+            f.set_vim(vim);
+            f.set_cursor(e.cy, e.cx);
+            Some(f)
+        };
         for e in self.tabs.iter_mut().flatten() {
-            let hit = e.path.as_ref().is_some_and(|p| touched.iter().any(|t| self.tree.root.join(t) == *p));
-            if hit && !e.dirty {
-                if let Some(mut fresh) = e.path.as_ref().and_then(|p| Editor::open(p).ok()) {
-                    fresh.set_vim(vim);
-                    fresh.set_cursor(e.cy, e.cx);
-                    *e = fresh;
+            if e.path.as_ref().is_some_and(|p| paths.contains(p)) && !e.dirty {
+                if let Some(f) = fresh_of(e) {
+                    *e = f;
                 }
             }
         }
-        let open = self.editor.path.clone();
-        if let Some(open) = open {
-            if touched.iter().any(|p| self.tree.root.join(p) == open) {
-                if self.editor.dirty {
-                    if let Some(r) = self.review.as_mut() {
-                        r.note.push_str(" · el editor tiene cambios sin guardar de ese archivo");
-                    }
-                } else if let Ok(mut e) = Editor::open(&open) {
-                    let (cy, cx) = (self.editor.cy, self.editor.cx);
-                    e.set_vim(self.vim);
-                    e.set_cursor(cy, cx);
-                    self.editor = e;
-                }
+        let Some(open) = self.editor.path.clone() else { return false };
+        if !paths.contains(&open) {
+            return false;
+        }
+        if self.editor.dirty {
+            return true;
+        }
+        if !open.exists() {
+            self.close_editor_tab();
+        } else if let Some(f) = fresh_of(&self.editor) {
+            self.editor = f;
+            self.after_editor_swap();
+        }
+        false
+    }
+
+    fn open_git(&mut self) {
+        match crate::git::GitPanel::open(&self.tree.root) {
+            Ok(p) => {
+                self.branch = Some(p.branch.clone()).filter(|b| !b.is_empty());
+                self.git = Some(p);
             }
+            Err(e) => self.notice = e,
+        }
+    }
+
+    fn git_key(&mut self, key: KeyEvent) {
+        let Some(g) = self.git.as_mut() else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(msg) = g.message.as_mut() {
+            match key.code {
+                KeyCode::Esc => g.message = None,
+                KeyCode::Enter => g.commit(),
+                KeyCode::Backspace => {
+                    msg.pop();
+                }
+                KeyCode::Char(c) if !ctrl => msg.push(c),
+                _ => {}
+            }
+        } else {
+            g.note.clear();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.git = None;
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char('k') => g.move_sel(-1),
+                KeyCode::Down | KeyCode::Char('j') => g.move_sel(1),
+                KeyCode::Char(' ') | KeyCode::Char('s') => g.toggle_stage(),
+                KeyCode::Char('u') => {
+                    if g.current().is_some_and(|e| e.staged()) {
+                        let path = g.current().map(|e| e.path.clone()).unwrap_or_default();
+                        match crate::git::unstage(&g.top, &path) {
+                            Ok(()) => g.note = format!("Sacado del commit {path}"),
+                            Err(e) => g.note = e,
+                        }
+                        g.refresh();
+                    }
+                }
+                KeyCode::Char('a') => g.stage_all(),
+                KeyCode::Tab => g.toggle_view(),
+                KeyCode::Char('d') => g.discard(),
+                KeyCode::Char('c') => g.message = Some(String::new()),
+                KeyCode::Char('r') => g.refresh(),
+                KeyCode::PageDown => g.scroll += 10,
+                KeyCode::PageUp => g.scroll = g.scroll.saturating_sub(10),
+                KeyCode::Enter | KeyCode::Char('e') => {
+                    let path = g.current().map(|e| g.top.join(&e.path));
+                    self.git = None;
+                    if let Some(p) = path.filter(|p| p.is_file()) {
+                        self.open_file(p);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(g) = self.git.as_mut() else { return };
+        let touched = std::mem::take(&mut g.touched);
+        self.branch = Some(g.branch.clone()).filter(|b| !b.is_empty());
+        if !touched.is_empty() {
+            self.reload_files(&touched);
+            self.tree.refresh();
         }
     }
 
@@ -1246,7 +1340,11 @@ impl App {
             r.scroll = (r.scroll as isize - delta as isize).max(0) as usize;
             return;
         }
-        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open {
+        if let Some(g) = self.git.as_mut() {
+            g.scroll = (g.scroll as isize - delta as isize).max(0) as usize;
+            return;
+        }
+        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() {
             return;
         }
         let panel = self
@@ -1280,7 +1378,7 @@ impl App {
 
     /// Clic izquierdo: enfoca el panel, cambia de chat o abre el menú de nuevo chat.
     pub fn on_click(&mut self, x: u16, y: u16) {
-        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open {
+        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() {
             return;
         }
         if self.editor_click(x, y, false) {
@@ -1447,6 +1545,11 @@ impl App {
 
         if self.picker.is_some() {
             self.picker_key(key);
+            return;
+        }
+
+        if self.git.is_some() {
+            self.git_key(key);
             return;
         }
 
@@ -1943,6 +2046,7 @@ impl App {
             KeyCode::Char('v') => self.toggle_vim(),
             KeyCode::Char('o') => self.open_repo_picker(),
             KeyCode::Char('f') => self.open_project_search(),
+            KeyCode::Char('g') => self.open_git(),
             _ => return false,
         }
         true

@@ -48,6 +48,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.psearch_open {
         draw_project_search(frame, frame.area(), app, t);
     }
+    if app.git.is_some() {
+        draw_git(frame, frame.area(), app, t);
+    }
     if app.show_help {
         draw_help_modal(frame, frame.area(), t);
     }
@@ -78,6 +81,10 @@ fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
         ),
         Span::styled("  ·  ", t.status_bar()),
         Span::styled(root_name, t.status_bar()),
+        Span::styled(
+            app.branch.as_ref().map(|b| format!("  {b}")).unwrap_or_default(),
+            Style::default().fg(t.ok).bg(t.bar_bg),
+        ),
         Span::styled("  ·  ", t.status_bar()),
         Span::styled("F1", t.status_key()),
         Span::styled(" ayuda  ", t.status_bar()),
@@ -607,7 +614,7 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
         Paragraph::new(vec![Line::from(Span::styled(bar, t.muted())), second]).style(t.surface()),
         comp,
     );
-    let modal = app.show_help || app.launcher.is_some() || app.settings.is_some() || app.installer.is_some() || app.review.is_some() || app.picker.is_some() || app.psearch_open;
+    let modal = app.show_help || app.launcher.is_some() || app.settings.is_some() || app.installer.is_some() || app.review.is_some() || app.picker.is_some() || app.psearch_open || app.git.is_some();
     if active && !app.composer.is_empty() && !modal {
         let col = 3 + shown.chars().count() as u16;
         let x = comp.x.saturating_add(col.min(comp.width.saturating_sub(1)));
@@ -716,6 +723,134 @@ fn draw_picker(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
     if app.picker.is_some() {
         let x = inner.x + 3 + p.query.chars().count().min(iw.saturating_sub(4)) as u16;
         frame.set_cursor_position(Position::new(x, inner.y));
+    }
+}
+
+/// Líneas coloreadas de un diff (verde añadido, rojo quitado, @@ en tono suave).
+fn diff_lines(d: &crate::checkpoint::FileDiff, width: usize, t: &Theme) -> Vec<Line<'static>> {
+    let add = Style::default().fg(t.ok).bg(t.bg);
+    let del = Style::default().fg(t.warn).bg(t.bg);
+    let mut out = vec![];
+    if d.binary {
+        out.push(Line::from(Span::styled("Archivo binario: sin vista de texto.", t.muted())));
+        return out;
+    }
+    if d.hunks.is_empty() {
+        out.push(Line::from(Span::styled("Sin diferencias de texto (archivo vacío o solo permisos).", t.muted())));
+    }
+    for hunk in &d.hunks {
+        for line in hunk.lines() {
+            let text: String = line.chars().take(width.saturating_sub(1)).collect();
+            let style = if line.starts_with("@@") {
+                t.muted()
+            } else if line.starts_with('+') {
+                add
+            } else if line.starts_with('-') {
+                del
+            } else {
+                t.body()
+            };
+            out.push(Line::from(Span::styled(format!(" {text}"), style)));
+        }
+    }
+    out
+}
+
+/// Panel de git (Alt+G): archivos cambiados, diff, preparar y commit.
+fn draw_git(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
+    let Some(g) = app.git.as_ref() else { return };
+    let w = area.width.saturating_sub(4).max(20);
+    let h = area.height.saturating_sub(2).max(8);
+    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    frame.render_widget(Clear, rect);
+    let branch = if g.branch.is_empty() { String::new() } else { format!("· {} ", g.branch) };
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::styled(" Git ", t.title_active()),
+            Span::styled(branch, Style::default().fg(t.ok).bg(t.bg)),
+        ]))
+        .borders(Borders::ALL)
+        .border_style(t.border_active())
+        .style(t.surface());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    if inner.height < 5 {
+        return;
+    }
+    let footer_h = 3u16;
+    let body_h = inner.height - footer_h;
+    let list_w = (inner.width / 3).clamp(22, 46).min(inner.width.saturating_sub(10));
+    let list = Rect::new(inner.x, inner.y, list_w, body_h);
+    let diff_area = Rect::new(inner.x + list_w + 1, inner.y, inner.width.saturating_sub(list_w + 1), body_h);
+
+    // Archivos: ● preparado (entrará al commit), letra del cambio.
+    let staged_n = g.entries.iter().filter(|e| e.staged()).count();
+    let mut rows = vec![Line::from(Span::styled(
+        format!(" {} cambios · {} preparados", g.entries.len(), staged_n),
+        t.muted(),
+    ))];
+    if g.entries.is_empty() {
+        rows.push(Line::from(Span::styled(" Todo limpio: no hay cambios.", t.body())));
+    }
+    let skip = g.sel.saturating_sub(body_h.saturating_sub(2) as usize);
+    for (i, e) in g.entries.iter().enumerate().skip(skip) {
+        let on = i == g.sel;
+        let style = if on { t.selected() } else { t.body() };
+        let mark = match (e.staged(), e.unstaged()) {
+            (true, false) => "●",
+            (true, true) => "◐",
+            _ => "○",
+        };
+        let color = if e.staged() { Style::default().fg(t.ok).bg(t.bg) } else { t.muted() };
+        rows.push(Line::from(vec![
+            Span::styled(if on { "›" } else { " " }, style),
+            Span::styled(format!("{mark} "), if on { style } else { color }),
+            Span::styled(format!("{} ", e.letter()), if on { style } else { t.muted() }),
+            Span::styled(tail_chars(&e.path, list_w.saturating_sub(6) as usize), style),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(rows).style(t.surface()), list);
+
+    // Diff del archivo elegido.
+    let mut out = vec![];
+    if let Some(e) = g.current() {
+        let view = if g.show_staged { "preparado (entra al commit)" } else { "sin preparar" };
+        let other = if e.staged() && e.unstaged() { " · Tab ver el otro" } else { "" };
+        out.push(Line::from(vec![
+            Span::styled(format!(" {} ", e.path), t.title_active()),
+            Span::styled(format!("· {view}{other}"), t.muted()),
+        ]));
+        if let Some(d) = &g.diff {
+            out.extend(diff_lines(d, diff_area.width as usize, t));
+        }
+    }
+    let max = out.len().saturating_sub(body_h as usize);
+    let start = g.scroll.min(max);
+    frame.render_widget(Paragraph::new(out.into_iter().skip(start).collect::<Vec<_>>()).style(t.surface()), diff_area);
+
+    // Pie: mensaje del commit o teclas.
+    let foot = Rect::new(inner.x, inner.y + body_h, inner.width, footer_h);
+    let note_style = if g.confirm_discard { Style::default().fg(t.warn).bg(t.bg) } else { t.title_active() };
+    let lines = if let Some(msg) = &g.message {
+        vec![
+            Line::from(Span::styled(format!(" Mensaje del commit ({staged_n} archivos preparados):"), t.title_active())),
+            Line::from(vec![Span::styled(" › ", t.title_active()), Span::styled(msg.clone(), t.body())]),
+            Line::from(Span::styled(if g.note.is_empty() { " Enter commit · Esc cancelar".to_string() } else { format!(" {}", g.note) }, t.muted())),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(format!(" {}", g.note), note_style)),
+            Line::from(Span::styled(
+                " ↑↓ archivo · Espacio/s preparar o sacar · a preparar todo · c commit · Tab vista · d descartar · Enter abrir · Esc",
+                t.muted(),
+            )),
+            Line::from(Span::styled(" ● preparado · ○ sin preparar · ◐ ambos · U archivo nuevo", t.muted())),
+        ]
+    };
+    frame.render_widget(Paragraph::new(lines).style(t.surface()), foot);
+    if let Some(msg) = &g.message {
+        let x = foot.x + 3 + msg.chars().count().min(foot.width.saturating_sub(4) as usize) as u16;
+        frame.set_cursor_position(Position::new(x, foot.y + 1));
     }
 }
 
@@ -1515,6 +1650,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from("  Ctrl+F        buscar en el archivo · Alt+F buscar en todo el proyecto"),
         Line::from("  Pestañas      Alt+N/P o Ctrl+RePág/AvPág · Ctrl+W cerrar · clic"),
         Line::from("  Alt+V         editor estilo Vim / estilo VS Code"),
+        Line::from("  Alt+G         git: ver cambios, preparar, commit y descartar"),
         Line::from("  Editor        escribe directo · Shift+flechas o arrastrar selecciona"),
         Line::from("                Ctrl+C/X/V copiar/cortar/pegar · Ctrl+Z/Y · Ctrl+A"),
         Line::from(""),
@@ -1863,6 +1999,59 @@ mod tests {
         typ(&mut app, "../fuera.txt");
         k(&mut app, KeyCode::Enter);
         assert!(!base.parent().unwrap().join("fuera.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn alt_g_shows_changes_stages_commits_and_discards() {
+        use std::process::Command;
+        let base = std::env::temp_dir().join(format!("zk-ui-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let run = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&base).args(args).status().unwrap().success());
+        run(&["init", "-q", "-b", "trabajo"]);
+        run(&["config", "user.name", "Prueba"]);
+        run(&["config", "user.email", "prueba@example.com"]);
+        std::fs::write(base.join("a.txt"), "uno\n").unwrap();
+        std::fs::write(base.join("b.txt"), "be\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "inicio"]);
+        let base = std::fs::canonicalize(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "uno\nagregado\n").unwrap();
+        std::fs::write(base.join("b.txt"), "be cambiado\n").unwrap();
+
+        let mut app = App::new(base.clone(), Some(base.join("b.txt")), None, false);
+        let mut t = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen_text(&t).contains("trabajo"), "la rama se ve en la barra");
+
+        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT));
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = screen_text(&t);
+        if std::env::var_os("ZK_SHOW").is_some() {
+            println!("{screen}");
+        }
+        assert!(screen.contains("2 cambios · 0 preparados") && screen.contains("+agregado"), "{screen}");
+
+        // Preparar a.txt y hacer commit con un mensaje.
+        app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        for c in "Agrega línea".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let log = Command::new("git").arg("-C").arg(&base).args(["log", "-1", "--format=%s"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "Agrega línea");
+        assert_eq!(app.git.as_ref().unwrap().entries.len(), 1);
+
+        // Descartar b.txt (abierto en el editor): pide confirmar y el editor se recarga.
+        assert_eq!(app.editor.lines[0], "be cambiado");
+        app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(std::fs::read_to_string(base.join("b.txt")).unwrap(), "be\n");
+        assert_eq!(app.editor.lines[0], "be");
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.git.is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 
