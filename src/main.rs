@@ -55,6 +55,7 @@ Uso: zk-terminal [opciones] [directorio | archivo]
   --history [texto]    imprime el historial guardado (lo que escribiste en agentes y shells)
   --index [dir]        crea el mapa del proyecto (.zk/INDEX.md y la base vectorial)
   --search texto       busca fragmentos en ese mapa, sin abrir el IDE
+  -V, --version        versión instalada
   -h, --help           esta ayuda
 
 Tus datos se guardan en $ZK_DATA_DIR o ~/.local/share/zk-terminal/zk.db";
@@ -84,6 +85,10 @@ fn main() -> io::Result<()> {
         match a.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("zk-terminal {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "--no-restore" => restore = false,

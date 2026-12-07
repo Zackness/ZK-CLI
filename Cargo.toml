@@ -2,8 +2,9 @@
 name = "zk-terminal"
 version = "0.1.0"
 edition = "2021"
-description = "Orquestador multi-agente en terminal (TUI IDE ligero estilo Vim)"
-license = "MIT"
+description = "IDE en la terminal con agentes de IA: editor estilo VS Code, git, LSP y revisión de cambios"
+license = "PolyForm-Noncommercial-1.0.0"
+repository = "https://github.com/Zackness/ZK-CLI"
 
 [dependencies]
 # Interfaz de terminal y manejo de eventos
