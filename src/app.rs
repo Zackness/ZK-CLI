@@ -74,7 +74,6 @@ pub enum Cmd {
     NextError,
     Save,
     CloseTab,
-    ToggleVim,
     Theme,
     NewTerminal,
     Rules,
@@ -97,7 +96,6 @@ pub const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Siguiente error del archivo", "Alt+E", Cmd::NextError),
     ("Guardar archivo", "Ctrl+S", Cmd::Save),
     ("Cerrar pestaña", "Ctrl+W", Cmd::CloseTab),
-    ("Editor estilo Vim / estilo VS Code", "Alt+V", Cmd::ToggleVim),
     ("Cambiar tema", "F6", Cmd::Theme),
     ("Nueva terminal", "Ctrl+B t", Cmd::NewTerminal),
     ("Reglas del proyecto para los agentes (ZK.md)", "", Cmd::Rules),
@@ -229,8 +227,6 @@ pub struct App {
     shadow: Option<crate::checkpoint::Shadow>,
     /// Revisión de cambios abierta (Ctrl+D en el chat).
     pub review: Option<crate::review::Review>,
-    /// Editor estilo Vim (Alt+V) en vez de estilo VS Code. Preferencia global.
-    pub vim: bool,
     /// Búsqueda en el archivo abierta (Ctrl+F): el texto buscado.
     pub find: Option<String>,
     /// Zona del texto del editor en pantalla (x, y, ancho, alto), para el ratón.
@@ -240,6 +236,8 @@ pub struct App {
     pub tab: usize,
     /// Ctrl+W pulsado una vez sobre una pestaña con cambios: falta confirmar.
     close_armed: bool,
+    /// Último aviso mostrado y desde cuándo (los avisos se ocultan solos).
+    pub notice_seen: (String, Instant),
     /// Selector abierto: archivos (Ctrl+P) o repos (Alt+O).
     pub picker: Option<crate::finder::Picker>,
     /// Servidores de lenguaje del repo (errores, definición, autocompletado).
@@ -376,12 +374,6 @@ impl App {
         }
 
         let theme = Theme::by_id(saved.get("theme").map(String::as_str).unwrap_or("negro"));
-        let vim = !cfg!(test) && crate::persist::pref("vim").as_deref() == Some("1");
-        if vim {
-            let (cy, cx) = (editor.cy, editor.cx);
-            editor.set_vim(true);
-            editor.set_cursor(cy, cx);
-        }
 
         let mut app = Self {
             active_panel,
@@ -409,7 +401,6 @@ impl App {
             parallel: None,
             shadow: None,
             review: None,
-            vim,
             find: None,
             editor_text: (0, 0, 0, 0),
             lsp: crate::lsp::Manager::new(tree_root_for_lsp.clone()),
@@ -428,6 +419,7 @@ impl App {
             tabs: vec![None],
             tab: 0,
             close_armed: false,
+            notice_seen: (String::new(), Instant::now()),
             picker: None,
             recent_files: Vec::new(),
             open_roots: Vec::new(),
@@ -527,8 +519,7 @@ impl App {
             if !p.is_file() || tabs.iter().flatten().any(|e| e.path.as_ref() == Some(&p)) {
                 continue;
             }
-            if let Ok(mut e) = Editor::open(&p) {
-                e.set_vim(self.vim);
+            if let Ok(e) = Editor::open(&p) {
                 let prev = std::mem::replace(&mut self.editor, e);
                 self.restore_draft();
                 tabs.push(Some(std::mem::replace(&mut self.editor, prev)));
@@ -591,7 +582,7 @@ impl App {
     fn close_editor_tab(&mut self) {
         if self.editor.dirty && !self.close_armed {
             self.close_armed = true;
-            self.notice = format!("{} tiene cambios sin guardar · Ctrl+W otra vez para cerrar y descartarlos", self.editor.title());
+            self.notice = format!("{} tiene cambios sin guardar.\n\nCtrl+W otra vez para cerrarlo y descartarlos.\nCtrl+S para guardarlos primero.", self.editor.title());
             return;
         }
         self.close_armed = false;
@@ -602,8 +593,7 @@ impl App {
         }
         self.tabs.remove(self.tab);
         if self.tabs.is_empty() {
-            let mut e = Editor::scratch();
-            e.set_vim(self.vim);
+            let e = Editor::scratch();
             self.editor = e;
             self.tabs.push(None);
             self.tab = 0;
@@ -782,6 +772,33 @@ impl App {
     pub fn is_inserting(&self) -> bool {
         (self.active_panel == Panel::Editor && self.editor.mode.writes())
             || (self.active_panel == Panel::Agents && self.open_chat.is_some() && !self.show_agent_pty)
+    }
+
+    /// Qué ventanas están abiertas: si cambia, se redibuja toda la pantalla para no
+    /// dejar restos de lo que había debajo.
+    pub fn overlay_sig(&self) -> u16 {
+        [
+            self.show_help,
+            self.intro,
+            self.launcher.is_some(),
+            self.settings.is_some(),
+            self.installer.is_some(),
+            self.review.is_some(),
+            self.picker.is_some(),
+            self.psearch_open,
+            self.git.is_some(),
+            self.parallel.is_some(),
+            self.confirming(),
+            self.prompt.is_some(),
+        ]
+        .iter()
+        .enumerate()
+        .fold(0, |acc, (i, on)| if *on { acc | 1 << i } else { acc })
+    }
+
+    /// Hay una confirmación pendiente (se muestra como tarjeta en el centro).
+    pub fn confirming(&self) -> bool {
+        self.quit_armed || self.close_armed
     }
 
     /// Hay algún chat respondiendo.
@@ -1440,10 +1457,8 @@ impl App {
     /// Recarga desde disco las pestañas de esos archivos (si no tienen cambios propios;
     /// un archivo borrado se cierra). Devuelve true si el activo tenía cambios y no se tocó.
     fn reload_files(&mut self, paths: &[PathBuf]) -> bool {
-        let vim = self.vim;
         let fresh_of = |e: &Editor| -> Option<Editor> {
             let mut f = Editor::open(e.path.as_ref()?).ok()?;
-            f.set_vim(vim);
             f.set_cursor(e.cy, e.cx);
             Some(f)
         };
@@ -1851,7 +1866,15 @@ impl App {
                 _ => unreachable!(),
             });
         let Some(panel) = panel else { return };
-        if panel == Panel::Agents && self.open_chat.is_some() && !self.show_agent_pty {
+        // Sobre la fila de pestañas del editor, la rueda cambia de pestaña.
+        let on_tabs = self.zones.iter().any(|z| matches!(z.kind, ZoneKind::Tab { panel: Panel::Editor, .. }) && z.y == y);
+        if panel == Panel::Editor && on_tabs {
+            self.cycle_editor_tab(if delta > 0 { -1 } else { 1 });
+        } else if panel == Panel::Editor {
+            self.editor.scroll_view(-(delta as isize));
+        } else if panel == Panel::Files {
+            self.tree.scroll_view(-(delta as isize));
+        } else if panel == Panel::Agents && self.open_chat.is_some() && !self.show_agent_pty {
             self.scroll_chat(delta);
         } else if panel.is_pty() {
             if let Some(s) = self.pty_mut(panel).active_mut() {
@@ -1993,7 +2016,7 @@ impl App {
             if alive > 0 {
                 what.push(format!("{alive} sesión(es) activa(s)"));
             }
-            self.notice = format!("{} — Ctrl+Q otra vez para salir", what.join(" y "));
+            self.notice = format!("Hay {}.\n\nCtrl+Q otra vez para salir igual.", what.join(" y "));
         } else {
             self.quit_discard = dirty;
             self.should_quit = true;
@@ -2398,7 +2421,6 @@ impl App {
                 }
             }
             Cmd::CloseTab => self.close_editor_tab(),
-            Cmd::ToggleVim => self.toggle_vim(),
             Cmd::Theme => self.open_settings(),
             Cmd::NewTerminal => self.spawn_shell(),
             Cmd::Rules => {
@@ -2591,17 +2613,6 @@ impl App {
         }
     }
 
-    fn toggle_vim(&mut self) {
-        self.vim = !self.vim;
-        crate::persist::set_pref("vim", if self.vim { "1" } else { "0" });
-        self.editor.set_vim(self.vim);
-        self.notice = if self.vim {
-            "Editor estilo Vim (i para escribir, Esc para NORMAL) · Alt+V vuelve al estilo VS Code".into()
-        } else {
-            "Editor estilo VS Code: escribe directo · Alt+V para estilo Vim".into()
-        };
-    }
-
     fn open_find(&mut self) {
         let seed = self
             .editor
@@ -2676,7 +2687,6 @@ impl App {
             KeyCode::Char('n') => self.cycle_tab(1),
             KeyCode::Char('p') => self.cycle_tab(-1),
             KeyCode::Char('z') => self.toggle_zoom(),
-            KeyCode::Char('v') => self.toggle_vim(),
             KeyCode::Char('o') => self.open_repo_picker(),
             KeyCode::Char('f') => self.open_project_search(),
             KeyCode::Char('g') => self.open_git(),
@@ -3057,8 +3067,7 @@ impl App {
             return;
         }
         match Editor::open(&path) {
-            Ok(mut e) => {
-                e.set_vim(self.vim);
+            Ok(e) => {
                 // El buffer de bienvenida sin cambios se reemplaza; lo demás queda en su pestaña.
                 let reuse = self.editor.path.is_none() && !self.editor.dirty;
                 let old = std::mem::replace(&mut self.editor, e);

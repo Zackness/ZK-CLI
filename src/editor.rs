@@ -1,8 +1,8 @@
 //! Editor de texto con resaltado de sintaxis.
 //!
 //! Por defecto funciona como VS Code (modo Edición: escribes directamente,
-//! Shift+flechas selecciona, Ctrl+C/X/V/Z/Y/A). Con Alt+V se usa estilo Vim
-//! (NORMAL / INSERT).
+//! Shift+flechas selecciona, Ctrl+C/X/V/Z/Y/A). Los modos NORMAL / INSERT
+//! quedan solo para los tests antiguos.
 
 use std::fs;
 use std::io::{self, Write};
@@ -183,7 +183,8 @@ impl Editor {
         }
     }
 
-    /// Cambia entre estilo VS Code (false) y estilo Vim (true).
+    /// Cambia entre estilo VS Code (false) y estilo Vim (true). Solo tests.
+    #[cfg(test)]
     pub fn set_vim(&mut self, vim: bool) {
         self.anchor = None;
         self.typing = false;
@@ -1216,6 +1217,21 @@ impl Editor {
         } else if dc >= self.scroll_x + w {
             self.scroll_x = dc + 1 - w;
         }
+    }
+
+    /// Rueda del ratón: desplaza la vista `lines` líneas (positivo baja) y lleva el
+    /// cursor con ella solo si quedaría fuera de la pantalla.
+    pub fn scroll_view(&mut self, lines: isize) {
+        let h = self.view_h.max(1);
+        let max = self.lines.len().saturating_sub(1) as isize;
+        self.scroll_y = (self.scroll_y as isize + lines).clamp(0, max) as usize;
+        if self.cy < self.scroll_y {
+            self.cy = self.scroll_y;
+        } else if self.cy >= self.scroll_y + h {
+            self.cy = (self.scroll_y + h - 1).min(self.lines.len() - 1);
+        }
+        self.cx = self.want_x;
+        self.clamp();
     }
 
     /// Calcula el resaltado de las líneas visibles.

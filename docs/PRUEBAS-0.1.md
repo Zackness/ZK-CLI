@@ -11,7 +11,7 @@ Prepara: `cargo install --path . --locked` y abre `zk-terminal` dentro de un rep
 - [ ] Pegar con Ctrl+V de la terminal (texto de varias líneas) queda bien indentado.
 - [ ] Ctrl+Z / Ctrl+Y deshacen y rehacen por rachas.
 - [ ] Ctrl+F busca mientras escribes; Enter va al siguiente.
-- [ ] Alt+V cambia a estilo Vim y se recuerda al reabrir la app.
+- [ ] La selección se ve con fondo resaltado (en el editor y en las listas).
 
 ## Pestañas y archivos
 - [ ] Ctrl+P encuentra archivos escribiendo parte del nombre; `archivo:42` va a la línea.

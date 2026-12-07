@@ -20,6 +20,7 @@ pub struct FileTree {
     pub entries: Vec<TreeEntry>,
     pub selected: usize,
     pub scroll: usize,
+    view_h: usize,
     expanded: HashSet<PathBuf>,
 }
 
@@ -30,6 +31,7 @@ impl FileTree {
             entries: Vec::new(),
             selected: 0,
             scroll: 0,
+            view_h: 20,
             expanded: HashSet::new(),
         };
         t.refresh();
@@ -111,8 +113,21 @@ impl FileTree {
         }
     }
 
+    /// Rueda del ratón: desplaza la lista; la selección acompaña si sale de la vista.
+    pub fn scroll_view(&mut self, lines: isize) {
+        let h = self.view_h.max(1);
+        let max = self.entries.len().saturating_sub(h) as isize;
+        self.scroll = (self.scroll as isize + lines).clamp(0, max.max(0)) as usize;
+        if self.selected < self.scroll {
+            self.selected = self.scroll;
+        } else if self.selected >= self.scroll + h {
+            self.selected = (self.scroll + h - 1).min(self.entries.len().saturating_sub(1));
+        }
+    }
+
     pub fn ensure_visible(&mut self, h: usize) {
         let h = h.max(1);
+        self.view_h = h;
         if self.selected < self.scroll {
             self.scroll = self.selected;
         } else if self.selected >= self.scroll + h {

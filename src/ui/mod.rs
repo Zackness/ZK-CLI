@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
@@ -63,6 +65,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.intro {
         draw_intro(frame, frame.area(), t);
     }
+    draw_notice(frame, frame.area(), app, t);
 }
 
 fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
@@ -850,9 +853,8 @@ fn draw_parallel(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
 /// Panel de git (Alt+G): archivos cambiados, diff, preparar y commit.
 fn draw_git(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
     let Some(g) = app.git.as_ref() else { return };
-    let w = area.width.saturating_sub(4).max(20);
-    let h = area.height.saturating_sub(2).max(8);
-    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    // Pantalla completa (menos la barra de título): nada de fondo asomando.
+    let rect = Rect::new(area.x, area.y + 1.min(area.height), area.width, area.height.saturating_sub(1));
     frame.render_widget(Clear, rect);
     let branch = if g.branch.is_empty() { String::new() } else { format!("· {} ", g.branch) };
     let block = Block::default()
@@ -1005,9 +1007,8 @@ fn draw_project_search(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
 /// Pantalla de revisión: archivos a la izquierda, diff del archivo a la derecha.
 fn draw_review(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
     let Some(r) = app.review.as_ref() else { return };
-    let w = area.width.saturating_sub(4).max(20);
-    let h = area.height.saturating_sub(2).max(8);
-    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    // Pantalla completa (menos la barra de título): nada de fondo asomando.
+    let rect = Rect::new(area.x, area.y + 1.min(area.height), area.width, area.height.saturating_sub(1));
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .title(Line::from(Span::styled(" Revisar cambios del agente ", t.title_active())))
@@ -1392,30 +1393,58 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
     let mut inner = block.inner(area);
     frame.render_widget(block, area);
 
-    // Pestañas de archivos abiertos (solo si hay más de una).
+    // Pestañas de archivos abiertos (solo si hay más de una). Ventana que siempre
+    // incluye la activa, con «‹ n» / «n ›» para las que quedan fuera.
     let titles = app.tab_titles();
     if titles.len() > 1 && inner.height > 2 {
-        let mut x = inner.x;
-        let mut spans = vec![];
-        for (i, (name, dirty, on)) in titles.iter().enumerate() {
-            let label = format!(" {name}{} ", if *dirty { " ●" } else { "" });
-            let w = label.chars().count() as u16;
-            if x + w > inner.x + inner.width {
-                spans.push(Span::styled("…", t.muted()));
+        let label = |(name, dirty, _): &(String, bool, bool)| format!(" {name}{} ", if *dirty { " ●" } else { "" });
+        let widths: Vec<u16> = titles.iter().map(|t| label(t).chars().count() as u16 + 1).collect();
+        let active_i = titles.iter().position(|t| t.2).unwrap_or(0);
+        let room = inner.width.saturating_sub(12);
+        let (mut a, mut b) = (active_i, active_i + 1);
+        let mut used = widths[active_i];
+        loop {
+            let mut grew = false;
+            if b < titles.len() && used + widths[b] <= room {
+                used += widths[b];
+                b += 1;
+                grew = true;
+            }
+            if a > 0 && used + widths[a - 1] <= room {
+                a -= 1;
+                used += widths[a];
+                grew = true;
+            }
+            if !grew {
                 break;
             }
-            let style = if *on {
-                Style::default().fg(t.bar_bg).bg(t.accent).add_modifier(Modifier::BOLD)
+        }
+        let mut x = inner.x;
+        let mut spans = vec![];
+        let more = Style::default().fg(t.accent).bg(t.bg).add_modifier(Modifier::BOLD);
+        if a > 0 {
+            let s = format!("‹ {a} ");
+            app.add_zone(x, inner.y, s.chars().count() as u16, 1, crate::app::ZoneKind::Tab { panel: Panel::Editor, index: a - 1 });
+            x += s.chars().count() as u16;
+            spans.push(Span::styled(s, more));
+        }
+        for i in a..b {
+            let text = label(&titles[i]);
+            let style = if titles[i].2 {
+                Style::default().fg(t.bg).bg(t.accent).add_modifier(Modifier::BOLD)
             } else {
                 t.muted()
             };
-            spans.push(Span::styled(label, style));
+            let w = text.chars().count() as u16;
             app.add_zone(x, inner.y, w, 1, crate::app::ZoneKind::Tab { panel: Panel::Editor, index: i });
-            x += w;
-            if x < inner.x + inner.width {
-                spans.push(Span::styled("│", t.muted()));
-                x += 1;
-            }
+            spans.push(Span::styled(text, style));
+            spans.push(Span::styled("│", t.muted()));
+            x += w + 1;
+        }
+        if b < titles.len() {
+            let s = format!(" {} ›", titles.len() - b);
+            app.add_zone(x, inner.y, s.chars().count() as u16, 1, crate::app::ZoneKind::Tab { panel: Panel::Editor, index: b });
+            spans.push(Span::styled(s, more));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)).style(t.surface()), Rect::new(inner.x, inner.y, inner.width, 1));
         inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
@@ -1482,7 +1511,7 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
             Span::styled("│ ", Style::default().fg(t.fg_dim).bg(row_bg)),
         ];
 
-        let sel = Style::default().bg(t.select_bg).fg(t.fg_bright);
+        let sel = t.text_selection();
         let mut cells = ed.line_cells_sel(idx, Style::default().fg(t.fg_bright).bg(row_bg), Some(sel));
         // Subraya el tramo de cada error o advertencia.
         for d in diags.iter().filter(|d| d.line <= idx && d.end_line >= idx) {
@@ -1513,6 +1542,54 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
             app.editor_cursor = Some((x, y));
         }
     }
+}
+
+/// Avisos: confirmaciones como tarjeta en el centro; el resto, en un recuadro abajo
+/// a la derecha que se oculta solo a los 8 segundos (o con la siguiente tecla).
+fn draw_notice(frame: &mut Frame, area: Rect, app: &mut App, t: &Theme) {
+    let text = if !app.notice.is_empty() { app.notice.clone() } else { app.editor.message.clone() };
+    if text.is_empty() {
+        return;
+    }
+    if app.notice_seen.0 != text {
+        app.notice_seen = (text.clone(), Instant::now());
+    }
+    let confirm = app.confirming();
+    if !confirm && app.notice_seen.1.elapsed() > Duration::from_secs(8) {
+        return;
+    }
+    let max_w = if confirm { 62 } else { 56 };
+    let w = area.width.saturating_sub(4).min(max_w).max(20);
+    let inner_w = w.saturating_sub(4) as usize;
+    // Altura según el texto ajustado.
+    let rows: usize = text
+        .split('\n')
+        .map(|l| (l.chars().count().max(1) + inner_w - 1) / inner_w.max(1))
+        .sum::<usize>()
+        + if confirm { 4 } else { 2 };
+    let h = (rows as u16).min(area.height.saturating_sub(2)).max(3);
+    let rect = if confirm {
+        Rect::new(area.x + (area.width - w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h)
+    } else {
+        Rect::new(area.x + area.width.saturating_sub(w + 1), area.y + area.height.saturating_sub(h + 1), w, h)
+    };
+    frame.render_widget(Clear, rect);
+    let color = if confirm { t.warn } else { t.accent };
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(color).bg(t.bg))
+        .style(t.surface())
+        .padding(Padding::horizontal(1));
+    if confirm {
+        block = block
+            .title(Line::from(Span::styled(" Confirmar ", Style::default().fg(t.warn).bg(t.bg).add_modifier(Modifier::BOLD))))
+            .padding(Padding::new(1, 1, 1, 0));
+    }
+    let mut lines: Vec<Line> = text.split('\n').map(|l| Line::from(Span::styled(l.to_string(), t.body()))).collect();
+    if confirm {
+        lines.push(Line::from(Span::styled("Esc cancela", t.muted())));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
 }
 
 /// Tarjeta de la primera vez: qué es y las cuatro cosas que hay que saber.
@@ -1738,21 +1815,7 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(format!(" {t} "), txt));
     };
 
-    let msg = if !app.notice.is_empty() {
-        app.notice.as_str()
-    } else {
-        ed.message.as_str()
-    };
-    if !msg.is_empty() {
-        spans.push(Span::styled(
-            format!("  {msg}  "),
-            Style::default()
-                .fg(t.warn)
-                .bg(t.bar_bg)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
+    // Los avisos no van en esta barra: salen en un recuadro (draw_notice).
     spans.push(Span::styled(" │", txt));
     if app.installer.is_some() {
         hint(&mut spans, "Enter", "instalar");
@@ -1906,7 +1969,6 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Ctrl+W", "cerrar la pestaña"),
         ("Alt+N / Alt+P", "pestaña siguiente / anterior (o Ctrl+RePág/AvPág, o clic)"),
         ("Tab / Shift+Tab", "sangría de las líneas seleccionadas"),
-        ("Alt+V", "cambiar a estilo Vim, y volver"),
     ]),
     ("Código", &[
         ("F12", "ir a la definición"),
@@ -1938,11 +2000,6 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("F6", "tema de colores"),
         ("Ctrl+B", "modo navegación: t nueva terminal · a agente · x cerrar · Esc salir"),
         ("Ctrl+Q", "salir (avisa si hay cambios sin guardar o sesiones abiertas)"),
-    ]),
-    ("Estilo Vim (Alt+V)", &[
-        ("i a o", "escribir (INSERT) · Esc vuelve a NORMAL"),
-        ("h j k l  w b  gg G", "moverse"),
-        ("x  dd  yy  p", "borrar / copiar / pegar la línea · u deshacer"),
     ]),
 ];
 
@@ -2495,6 +2552,72 @@ mod tests {
         show("panel de chats", &mut app);
         app.focus(Panel::Terminal);
         show("terminal", &mut app);
+    }
+
+    #[test]
+    fn wheel_scrolls_editor_and_files_and_tabs_show_hidden_counts() {
+        let base = std::env::temp_dir().join(format!("zk-ui-wheel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let long: String = (1..=200).map(|i| format!("línea {i}\n")).collect();
+        std::fs::write(base.join("largo.txt"), &long).unwrap();
+        for i in 0..40 {
+            std::fs::write(base.join(format!("archivo_{i:02}.txt")), "x").unwrap();
+        }
+        let mut app = App::new(base.clone(), Some(base.join("largo.txt")), None, false);
+        let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let zone = |app: &App, p: Panel| *app.zones.iter().find(|z| matches!(z.kind, crate::app::ZoneKind::Panel(q) if q == p)).unwrap();
+
+        // Rueda en el editor: la vista baja y el cursor la acompaña.
+        let ed = zone(&app, Panel::Editor);
+        for _ in 0..10 {
+            app.on_wheel(ed.x + 5, ed.y + 5, -3);
+        }
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.editor.scroll_y, 30);
+        assert!(screen_text(&t).contains("línea 31"));
+        assert!(app.editor.cy >= 30);
+
+        // Rueda en el árbol de archivos.
+        let files = zone(&app, Panel::Files);
+        let before = app.tree.scroll;
+        assert!(before > 0, "el archivo abierto (el último) está a la vista");
+        for _ in 0..5 {
+            app.on_wheel(files.x + 2, files.y + 3, 3);
+        }
+        assert!(app.tree.scroll < before);
+
+        // Muchas pestañas: la activa siempre se ve, con contadores de las ocultas.
+        for i in 0..12 {
+            app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+            for c in format!("archivo_{i:02}").chars() {
+                app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = screen_text(&t);
+        assert!(screen.contains("archivo_11.txt"), "{screen}");
+        assert!(screen.contains("‹ "), "indicador de pestañas a la izquierda: {screen}");
+        // Clic en «‹ n» lleva a la anterior oculta.
+        let left = *app.zones.iter().find(|z| matches!(z.kind, crate::app::ZoneKind::Tab { panel: Panel::Editor, .. })).unwrap();
+        app.on_click(left.x, left.y);
+        assert!(app.tab < 12);
+
+        // Aviso normal en recuadro; Ctrl+W con cambios, como tarjeta «Confirmar».
+        app.on_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = screen_text(&t);
+        assert!(screen.contains("Confirmar") && screen.contains("Ctrl+W otra vez") && screen.contains("Esc cancela"), "{screen}");
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.confirming());
+        app.notice = "Traídos 3 archivos al repo · Alt+G para verlos o descartarlos".into();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = screen_text(&t);
+        assert!(screen.contains("Traídos 3 archivos") && screen.contains("descartarlos"), "el aviso se lee completo: {screen}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

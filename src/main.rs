@@ -251,12 +251,18 @@ impl Workspaces {
 
 fn run(terminal: &mut Term, ws: &mut Workspaces) -> io::Result<()> {
     let mut last_insert: Option<bool> = None;
+    let mut last_overlay: Option<(usize, u16)> = None;
     let mut needs_draw = true;
 
     loop {
         ws.share();
         let app = &mut ws.apps[ws.active];
         if needs_draw {
+            let sig = (ws.active, app.overlay_sig());
+            if last_overlay != Some(sig) {
+                terminal.clear()?;
+                last_overlay = Some(sig);
+            }
             terminal.draw(|frame| ui::draw(frame, app))?;
             needs_draw = false;
 
@@ -296,6 +302,17 @@ fn run(terminal: &mut Term, ws: &mut Workspaces) -> io::Result<()> {
         }
 
         app.persist_tick(false);
+
+        // Los avisos se ocultan solos a los 8 s (las confirmaciones esperan respuesta).
+        if (!app.notice.is_empty() || !app.editor.message.is_empty())
+            && !app.confirming()
+            && &app.notice_seen.0 == if app.notice.is_empty() { &app.editor.message } else { &app.notice }
+            && app.notice_seen.1.elapsed() > Duration::from_secs(8)
+        {
+            app.notice.clear();
+            app.editor.message.clear();
+            needs_draw = true;
+        }
 
         if app.should_quit {
             break;

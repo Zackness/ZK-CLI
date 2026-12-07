@@ -57,7 +57,6 @@ Pulsa **F1** dentro de la app para ver todos los atajos.
 | Ctrl+S | guardar |
 | Ctrl+W | cerrar pestaña |
 | Alt+N / Alt+P | pestaña siguiente / anterior |
-| Alt+V | cambiar a estilo Vim (y volver) |
 
 Lo copiado llega también al portapapeles del sistema (OSC 52: Windows Terminal, iTerm2, WezTerm, kitty y por SSH).
 

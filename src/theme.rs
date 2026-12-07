@@ -63,7 +63,7 @@ pub const THEMES: &[Theme] = &[
         rgb(80, 210, 220),
         rgb(150, 236, 242),
         rgb(16, 22, 24),
-        rgb(0, 42, 48),
+        rgb(28, 92, 100),
     ),
     theme(
         "monocromo",
@@ -72,7 +72,7 @@ pub const THEMES: &[Theme] = &[
         rgb(210, 210, 210),
         rgb(255, 255, 255),
         rgb(22, 22, 22),
-        rgb(42, 42, 42),
+        rgb(84, 84, 84),
     ),
     theme(
         "medianoche",
@@ -81,7 +81,7 @@ pub const THEMES: &[Theme] = &[
         rgb(110, 168, 255),
         rgb(176, 208, 255),
         rgb(12, 16, 28),
-        rgb(16, 32, 64),
+        rgb(38, 72, 132),
     ),
     theme(
         "ambar",
@@ -90,7 +90,7 @@ pub const THEMES: &[Theme] = &[
         rgb(255, 176, 64),
         rgb(255, 214, 140),
         rgb(26, 18, 8),
-        rgb(56, 36, 8),
+        rgb(112, 74, 18),
     ),
     theme(
         "esmeralda",
@@ -99,7 +99,7 @@ pub const THEMES: &[Theme] = &[
         rgb(72, 214, 150),
         rgb(160, 240, 196),
         rgb(8, 24, 16),
-        rgb(8, 48, 32),
+        rgb(20, 98, 66),
     ),
     theme(
         "violeta",
@@ -108,7 +108,7 @@ pub const THEMES: &[Theme] = &[
         rgb(196, 148, 255),
         rgb(224, 196, 255),
         rgb(22, 14, 30),
-        rgb(46, 24, 64),
+        rgb(86, 50, 122),
     ),
     theme(
         "carmesi",
@@ -117,7 +117,7 @@ pub const THEMES: &[Theme] = &[
         rgb(255, 108, 132),
         rgb(255, 176, 186),
         rgb(28, 10, 14),
-        rgb(64, 16, 24),
+        rgb(122, 34, 50),
     ),
 ];
 
@@ -182,11 +182,17 @@ impl Theme {
         Style::default().fg(self.fg_bright).bg(self.bg)
     }
 
+    /// Fila elegida en una lista: fondo de acento y texto oscuro, bien visible.
     pub fn selected(&self) -> Style {
         Style::default()
-            .fg(self.fg_bright)
-            .bg(self.select_bg)
+            .fg(self.bg)
+            .bg(self.accent)
             .add_modifier(Modifier::BOLD)
+    }
+
+    /// Texto seleccionado en el editor: fondo claro que deja ver los colores del código.
+    pub fn text_selection(&self) -> Style {
+        Style::default().bg(self.select_bg).add_modifier(Modifier::BOLD)
     }
 }
 
