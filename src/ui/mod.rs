@@ -1350,7 +1350,8 @@ fn clip_cells(cells: &[Cell], scroll_x: usize, width: usize, bg: Option<Color>) 
             break;
         }
         let mut st = cell.style;
-        if let Some(bg) = bg {
+        // El fondo de la línea solo donde la celda no trae uno propio (la selección sí).
+        if let (Some(bg), None) = (bg, st.bg) {
             st = st.bg(bg);
         }
         if cur_style != Some(st) {
@@ -1507,7 +1508,7 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
         };
 
         let mut spans = vec![
-            Span::styled(format!("{:>w$}{mark}", idx + 1, w = digits.saturating_sub(1)), num_style),
+            Span::styled(format!("{:>digits$}{mark}", idx + 1), num_style),
             Span::styled("│ ", Style::default().fg(t.fg_dim).bg(row_bg)),
         ];
 
@@ -2617,6 +2618,35 @@ mod tests {
         t.draw(|f| draw(f, &mut app)).unwrap();
         let screen = screen_text(&t);
         assert!(screen.contains("Traídos 3 archivos") && screen.contains("descartarlos"), "el aviso se lee completo: {screen}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn selected_text_really_gets_the_selection_background() {
+        let base = std::env::temp_dir().join(format!("zk-ui-sel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.rs"), "fn main() {}\nlet x = 1;\n").unwrap();
+        let mut app = App::new(base.clone(), Some(base.join("a.rs")), None, false);
+        app.focus(Panel::Editor);
+        app.editor.select((0, 0), (0, 7)); // «fn main»
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let (ex, ey, _, _) = app.editor_text;
+        let buf = t.backend().buffer().clone();
+        let sel = app.appearance().select_bg;
+        for x in ex..ex + 7 {
+            assert_eq!(buf[(x, ey)].bg, sel, "la celda {} seleccionada tiene el fondo de selección", x - ex);
+        }
+        assert_ne!(buf[(ex + 8, ey)].bg, sel, "lo no seleccionado conserva su fondo");
+        assert_ne!(buf[(ex, ey + 1)].bg, sel);
+        // En las listas, la fila elegida lleva el fondo de acento.
+        app.focus(Panel::Files);
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        let accent = app.appearance().accent;
+        let found = (0..24u16).any(|y| (0..120u16).any(|x| buf[(x, y)].bg == accent && buf[(x, y)].symbol() == "a"));
+        assert!(found, "la fila elegida de Archivos tiene fondo de acento");
         let _ = std::fs::remove_dir_all(&base);
     }
 
