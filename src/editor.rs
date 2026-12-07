@@ -74,6 +74,8 @@ pub struct Editor {
     typing: bool,
     /// Texto copiado que la app debe enviar al portapapeles del sistema.
     pub clipboard_out: Option<String>,
+    /// Buffer sin archivo recién abierto: se muestra la bienvenida en su lugar.
+    pub welcome: bool,
 }
 
 fn char_len(s: &str) -> usize {
@@ -119,20 +121,20 @@ fn first_nonblank(s: &str) -> usize {
 impl Editor {
     /// Buffer vacío con texto de bienvenida (sin archivo).
     pub fn scratch() -> Self {
-        let welcome = [
-            "zk-terminal — editor",
-            "",
-            "  Ctrl+P              abrir un archivo del repo escribiendo su nombre",
-            "  Alt+O               cambiar de repo (los demás siguen abiertos)",
-            "  Escribe directo     como en VS Code · Shift+flechas selecciona",
-            "  Ctrl+C / X / V      copiar / cortar / pegar · Ctrl+A todo",
-            "  Ctrl+Z / Ctrl+Y     deshacer / rehacer · Ctrl+S guardar",
-            "  Ctrl+F              buscar en el archivo",
-            "  Alt+V               cambiar a estilo Vim (y volver)",
-            "  F1                  ayuda completa",
-        ]
-        .join("\n");
-        Self::from_text(None, &welcome)
+        let mut e = Self::from_text(None, "");
+        e.welcome = true;
+        e
+    }
+
+    /// Al empezar a escribir sobre la bienvenida, queda un buffer vacío.
+    fn leave_welcome(&mut self) {
+        if self.welcome {
+            self.welcome = false;
+            self.lines = vec![String::new()];
+            self.cx = 0;
+            self.cy = 0;
+            self.hl.invalidate_from(0);
+        }
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -177,6 +179,7 @@ impl Editor {
             anchor: None,
             typing: false,
             clipboard_out: None,
+            welcome: false,
         }
     }
 
@@ -337,6 +340,12 @@ impl Editor {
     // ---------------------------------------------------------------- input
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        if self.welcome
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab)
+        {
+            self.leave_welcome();
+        }
         if self.mode == Mode::Edit {
             return self.edit(key);
         }
@@ -358,6 +367,7 @@ impl Editor {
     }
 
     pub fn paste(&mut self, text: &str) {
+        self.leave_welcome();
         if self.mode == Mode::Edit {
             self.checkpoint();
             self.typing = false;
@@ -1218,6 +1228,7 @@ impl Editor {
     }
 
     /// Celdas ya expandidas (tabs → espacios) y con estilo de sintaxis.
+    #[cfg(test)]
     pub fn line_cells(&self, idx: usize, base: RStyle) -> Vec<Cell> {
         self.line_cells_sel(idx, base, None)
     }

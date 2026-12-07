@@ -13,6 +13,7 @@ mod persist;
 mod parallel;
 mod pty;
 mod review;
+mod rules;
 mod search;
 mod theme;
 mod tree;

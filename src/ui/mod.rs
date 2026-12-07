@@ -58,7 +58,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_parallel(frame, frame.area(), app, t);
     }
     if app.show_help {
-        draw_help_modal(frame, frame.area(), t);
+        draw_help_modal(frame, frame.area(), app, t);
+    }
+    if app.intro {
+        draw_intro(frame, frame.area(), t);
     }
 }
 
@@ -70,66 +73,61 @@ fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| app.tree.root.display().to_string());
+    let bar = t.status_bar();
+    let bold = Style::default().fg(t.fg_bright).bg(t.bar_bg).add_modifier(Modifier::BOLD);
 
-    let line = Line::from(vec![
+    // Izquierda: dónde estás (repo, rama, otros repos abiertos, paneles ocultos).
+    let mut left = vec![
         Span::styled(" zk ", t.title_bar()),
-        Span::styled(
-            "terminal",
-            Style::default().fg(t.fg_bright).bg(t.bar_bg),
-        ),
-        Span::styled("  ·  ", t.status_bar()),
-        Span::styled(
-            t.name,
-            Style::default()
-                .fg(t.accent)
-                .bg(t.bar_bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  ·  ", t.status_bar()),
-        Span::styled(root_name, t.status_bar()),
-        Span::styled(
-            app.branch.as_ref().map(|b| format!("  {b}")).unwrap_or_default(),
-            Style::default().fg(t.ok).bg(t.bar_bg),
-        ),
-        Span::styled("  ·  ", t.status_bar()),
-        Span::styled("F1", t.status_key()),
-        Span::styled(" ayuda  ", t.status_bar()),
-        Span::styled("F6", t.status_key()),
-        Span::styled(" tema  ", t.status_bar()),
-        Span::styled("ocultar/mostrar:  ", t.status_bar()),
-        Span::styled("F2", t.status_key()),
-        Span::styled(format!(" agentes{}  ", mark(app, Panel::Agents)), t.status_bar()),
-        Span::styled("F3", t.status_key()),
-        Span::styled(format!(" editor{}  ", mark(app, Panel::Editor)), t.status_bar()),
-        Span::styled("F4", t.status_key()),
-        Span::styled(format!(" archivos{}  ", mark(app, Panel::Files)), t.status_bar()),
-        Span::styled("F5", t.status_key()),
-        Span::styled(format!(" terminal{}  ", mark(app, Panel::Terminal)), t.status_bar()),
-        Span::styled(
-            if app.zoom { " ZOOM (^B z) " } else { "" },
-            Style::default()
-                .fg(t.warn)
-                .bg(t.bar_bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-
-    frame.render_widget(
-        Paragraph::new(line)
-            .style(t.status_bar())
-            .alignment(Alignment::Left),
-        area,
-    );
-}
-
-/// Marca ✓ si el panel está visible, ✗ si está oculto.
-fn mark(app: &App, p: Panel) -> &'static str {
-    if app.is_shown(p) {
-        ""
-    } else {
-        " (oculto)"
+        Span::styled(format!(" {root_name}"), bold),
+    ];
+    if let Some(b) = &app.branch {
+        left.push(Span::styled(format!("  ⎇ {b}"), Style::default().fg(t.ok).bg(t.bar_bg)));
     }
+    let others = app.open_roots.len().saturating_sub(1);
+    if others > 0 {
+        left.push(Span::styled(
+            format!("   +{others} repo{} abierto{} (Alt+O)", if others == 1 { "" } else { "s" }, if others == 1 { "" } else { "s" }),
+            Style::default().fg(t.accent_alt).bg(t.bar_bg),
+        ));
+    }
+    let hidden: Vec<&str> = [
+        (Panel::Agents, "chats F2"),
+        (Panel::Editor, "editor F3"),
+        (Panel::Files, "archivos F4"),
+        (Panel::Terminal, "terminal F5"),
+    ]
+    .iter()
+    .filter(|(p, _)| !app.is_shown(*p))
+    .map(|(_, n)| *n)
+    .collect();
+    if !hidden.is_empty() {
+        left.push(Span::styled(format!("   ocultos: {}", hidden.join(", ")), bar));
+    }
+    if app.zoom {
+        left.push(Span::styled(
+            "   ZOOM (Alt+Z)",
+            Style::default().fg(t.warn).bg(t.bar_bg).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    // Derecha: lo único que hay que recordar para descubrir todo lo demás.
+    let right = vec![
+        Span::styled("Alt+X", t.status_key()),
+        Span::styled(" comandos  ", bar),
+        Span::styled("F1", t.status_key()),
+        Span::styled(" ayuda ", bar),
+    ];
+    let lw: usize = left.iter().map(|s| s.content.chars().count()).sum();
+    let rw: usize = right.iter().map(|s| s.content.chars().count()).sum();
+    let mut spans = left;
+    if lw + rw < area.width as usize {
+        spans.push(Span::styled(" ".repeat(area.width as usize - lw - rw), bar));
+        spans.extend(right);
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(bar).alignment(Alignment::Left), area);
 }
+
 
 fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) {
     // Agentes IA (izq) | Editor arriba + Terminal abajo (centro) | Archivos (der).
@@ -458,50 +456,69 @@ fn agent_label(cmd: &str) -> &str {
 fn draw_chat_list(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, active: bool) {
     let total = app.chats.len() + PRESETS.len();
     let pick = if total == 0 { 0 } else { app.agent_pick.min(total - 1) };
+    let w = body.width as usize;
+    let fit = |s: &str, n: usize| -> String {
+        if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>()) }
+    };
     let mut lines: Vec<Line> = Vec::new();
     let mut hits: Vec<Option<ZoneKind>> = Vec::new();
-    lines.push(Line::from(Span::styled("  Tus conversaciones", t.body())));
-    hits.push(None);
+    let push = |lines: &mut Vec<Line<'static>>, hits: &mut Vec<Option<ZoneKind>>, l: Line<'static>, h: Option<ZoneKind>| {
+        lines.push(l);
+        hits.push(h);
+    };
+
     if app.chats.is_empty() {
-        lines.push(Line::from(Span::styled("  Aún no hay ninguna. Elige un agente.", t.muted())));
-        hits.push(None);
+        push(&mut lines, &mut hits, Line::from(""), None);
+        push(&mut lines, &mut hits, Line::from(Span::styled(fit(" Empieza un chat con un agente", w), t.title_active())), None);
+        push(&mut lines, &mut hits, Line::from(Span::styled(fit(" Tus conversaciones se guardan solas.", w), t.muted())), None);
+    } else {
+        push(&mut lines, &mut hits, Line::from(Span::styled(" Chats", t.title_active())), None);
+        for (i, c) in app.chats.iter().enumerate() {
+            let on = i == pick;
+            let style = row_style(on, active, t);
+            let used = crate::chat::total_usage(c.messages.iter().filter(|m| m.role == "usage").map(|m| m.body.as_str()));
+            let mut info = agent_label(&c.agent).to_string();
+            if !used.is_empty() {
+                info.push_str(&format!(" · {}", used.label()));
+            }
+            let (state, color) = match app.job(c.id) {
+                Some(j) if !j.questions.is_empty() => (" · ? te pregunta algo", t.warn),
+                Some(_) => (" · ● respondiendo…", t.ok),
+                None => ("", t.fg_dim),
+            };
+            let kind = Some(ZoneKind::OpenChat(c.id));
+            push(&mut lines, &mut hits, Line::from(Span::styled(format!(" {} {}", if on { "›" } else { " " }, fit(&c.title, w.saturating_sub(4))), style)), kind);
+            push(
+                &mut lines,
+                &mut hits,
+                Line::from(vec![
+                    Span::styled(format!("   {}", fit(&info, w.saturating_sub(4 + state.chars().count()))), t.muted()),
+                    Span::styled(state.to_string(), Style::default().fg(color).bg(t.bg)),
+                ]),
+                kind,
+            );
+        }
     }
-    for (i, c) in app.chats.iter().enumerate() {
-        let on = i == pick;
-        let style = row_style(on, active, t);
-        let marker = if on { "›" } else { " " };
-        let state = match app.job(c.id) {
-            Some(j) if !j.questions.is_empty() => Span::styled("  ? espera tu respuesta", Style::default().fg(t.warn).bg(t.bg)),
-            Some(_) => Span::styled("  ● respondiendo…", Style::default().fg(t.ok).bg(t.bg)),
-            None => Span::raw(""),
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {marker} {}  · {}", c.title, agent_label(&c.agent)), style),
-            state,
-        ]));
-        hits.push(Some(ZoneKind::OpenChat(c.id)));
-    }
-    lines.push(Line::from(""));
-    hits.push(None);
-    lines.push(Line::from(Span::styled("  Nuevo  ·  ↑↓ elegir  ·  Enter  ·  1-5 directo", t.muted())));
-    hits.push(None);
+
+    push(&mut lines, &mut hits, Line::from(""), None);
+    push(&mut lines, &mut hits, Line::from(Span::styled(" Nuevo chat", t.title_active())), None);
     for (i, p) in PRESETS.iter().enumerate() {
         let on = app.chats.len() + i == pick;
         let style = row_style(on, active, t);
-        let marker = if on { "›" } else { " " };
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {marker} {}  {:<14}", i + 1, p.name), style),
-            Span::styled(p.desc, if on { style } else { t.muted() }),
-        ]));
-        hits.push(Some(ZoneKind::PickPreset(i)));
+        let name = format!(" {} {}  {:<12}", if on { "›" } else { " " }, i + 1, p.name);
+        let room = w.saturating_sub(name.chars().count());
+        let desc = if room > 6 { fit(p.desc, room) } else { String::new() };
+        push(&mut lines, &mut hits, Line::from(vec![Span::styled(name, style), Span::styled(desc, if on { style } else { t.muted() })]), Some(ZoneKind::PickPreset(i)));
     }
-    lines.push(Line::from(""));
-    hits.push(None);
-    lines.push(Line::from(Span::styled(
-        "  Al entrar ves este chat. El CLI corre por debajo y la conversación se guarda.",
-        t.muted(),
-    )));
-    hits.push(None);
+    push(&mut lines, &mut hits, Line::from(""), None);
+    push(
+        &mut lines,
+        &mut hits,
+        Line::from(vec![Span::styled(" ⇉ ", t.title_active()), Span::styled(fit("Mismo encargo a varios agentes · Alt+A", w.saturating_sub(3)), t.body())]),
+        Some(ZoneKind::Parallel),
+    );
+    push(&mut lines, &mut hits, Line::from(""), None);
+    push(&mut lines, &mut hits, Line::from(Span::styled(fit(" ↑↓ elegir · Enter abrir · 1-5 directo", w), t.muted())), None);
 
     let shown = lines.len().min(body.height as usize);
     for (i, hit) in hits.iter().take(shown).enumerate() {
@@ -509,10 +526,7 @@ fn draw_chat_list(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, activ
             app.add_zone(body.x, body.y + i as u16, body.width, 1, *kind);
         }
     }
-    frame.render_widget(
-        Paragraph::new(lines).style(t.surface()),
-        body,
-    );
+    frame.render_widget(Paragraph::new(lines).style(t.surface()), body);
 }
 
 fn row_style(on: bool, active: bool, t: &Theme) -> Style {
@@ -547,6 +561,9 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
     for m in &chat.messages {
         if m.role == "changes" {
             push_changes(&mut lines, &m.body, t, width);
+            continue;
+        }
+        if m.role == "usage" {
             continue;
         }
         if m.role == "worktree" {
@@ -683,6 +700,7 @@ fn draw_picker(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
     let title = match p.kind {
         crate::finder::PickKind::Repos => " Cambiar de repo ",
         crate::finder::PickKind::Mention => " Mencionar archivo en el chat ",
+        crate::finder::PickKind::Commands => " Comandos ",
         crate::finder::PickKind::Files => " Abrir archivo ",
     };
     let block = Block::default()
@@ -712,6 +730,10 @@ fn draw_picker(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
         let on = row == p.sel;
         let style = if on { t.selected() } else { t.body() };
         let (dir, name) = match item.rsplit_once('/') {
+            _ if p.kind == crate::finder::PickKind::Commands => match item.split_once("  ·  ") {
+                Some((label, keys)) => (keys.to_owned(), label.to_owned()),
+                None => (String::new(), item.clone()),
+            },
             Some((d, n)) => (d.to_owned(), n.to_owned()),
             None => (String::new(), item.clone()),
         };
@@ -1357,7 +1379,15 @@ fn clip_cells(cells: &[Cell], scroll_x: usize, width: usize, bg: Option<Color>) 
 fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
     let t = app.appearance();
     let active = app.active_panel == Panel::Editor;
-    let title = title_line('2', &format!("Editor · {}", app.editor.title()), active, t);
+    let shown_path = match app.editor.path.as_ref() {
+        Some(p) => {
+            let rel = p.strip_prefix(&app.tree.root).unwrap_or(p).display().to_string();
+            if app.editor.dirty { format!("{rel} ●") } else { rel }
+        }
+        None if app.editor.dirty => "[sin nombre] ●".to_string(),
+        None => "bienvenida".to_string(),
+    };
+    let title = title_line('2', &format!("Editor · {shown_path}"), active, t);
     let block = panel_block(title, active, t);
     let mut inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1397,6 +1427,11 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
 
     let show_cursor = active && !app.show_help && app.settings.is_none() && app.installer.is_none();
     app.editor_cursor = None;
+    if app.editor.welcome {
+        app.editor_text = (0, 0, 0, 0);
+        draw_welcome(frame, inner, app, t);
+        return;
+    }
     let ed = &mut app.editor;
 
     let digits = ed.lines.len().to_string().len().max(3);
@@ -1478,6 +1513,64 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
             app.editor_cursor = Some((x, y));
         }
     }
+}
+
+/// Tarjeta de la primera vez: qué es y las cuatro cosas que hay que saber.
+fn draw_intro(frame: &mut Frame, area: Rect, t: &Theme) {
+    let w = area.width.saturating_sub(4).min(66).max(30);
+    let h = 16u16.min(area.height);
+    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(t.border_active())
+        .style(t.surface())
+        .padding(Padding::new(2, 2, 1, 0));
+    let key = Style::default().fg(t.accent).bg(t.bg).add_modifier(Modifier::BOLD);
+    let row = |k: &str, d: &str| Line::from(vec![Span::styled(format!("{k:<9}"), key), Span::styled(d.to_string(), t.body())]);
+    let lines = vec![
+        Line::from(Span::styled("Bienvenido a zk-terminal", t.title_active())),
+        Line::from(Span::styled("Un IDE en tu terminal, con agentes de IA.", t.muted())),
+        Line::from(""),
+        row("Escribe", "directo en el editor, como en VS Code"),
+        row("Ctrl+P", "abre archivos · Alt+F busca en todo el proyecto"),
+        row("F7", "chat con un agente · Ctrl+D revisa lo que cambió"),
+        row("Alt+O", "cambia de repo sin cerrar nada"),
+        row("Alt+X", "todas las acciones por nombre · F1 ayuda"),
+        Line::from(""),
+        Line::from(Span::styled("Con el ratón: clic en paneles y pestañas, rueda para desplazarte.", t.muted())),
+        Line::from(""),
+        Line::from(Span::styled("Pulsa cualquier tecla para empezar", t.title_active())),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), rect);
+}
+
+/// Lo primero que se ve sin archivo abierto: qué hacer para empezar.
+fn draw_welcome(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
+    let key = Style::default().fg(t.accent).bg(t.bg).add_modifier(Modifier::BOLD);
+    let row = |k: &str, d: &str| Line::from(vec![Span::styled(format!("    {k:<10}"), key), Span::styled(d.to_string(), t.body())]);
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled("  Abre algo para empezar", t.title_active())),
+        row("Ctrl+P", "abrir un archivo del repo"),
+        row("Alt+3", "explorar las carpetas"),
+        row("Alt+O", "abrir otro repo"),
+        Line::from(""),
+        Line::from(Span::styled("  Trabaja con IA", t.title_active())),
+        row("F7", "chat con un agente"),
+        row("Alt+A", "el mismo encargo a varios agentes"),
+        Line::from(""),
+        Line::from(Span::styled("  ¿Buscas algo más?", t.title_active())),
+        row("Alt+X", "todas las acciones por nombre"),
+        row("F1", "ayuda"),
+        Line::from(""),
+        Line::from(Span::styled("  O empieza a escribir: esto se vuelve una hoja en blanco.", t.muted())),
+    ];
+    let open_tabs = app.tab_titles().len();
+    if open_tabs > 1 {
+        lines.insert(1, Line::from(Span::styled(format!("  Tienes {} pestañas abiertas · Alt+N para ir a ellas", open_tabs - 1), t.muted())));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).style(t.surface()), area);
 }
 
 /// Lista de autocompletado debajo (o encima) del cursor del editor.
@@ -1794,92 +1887,147 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(Line::from(spans)).style(txt), area);
 }
 
-fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
-    let width = area.width.clamp(40, 70);
-    let height = area.height.clamp(12, 36);
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let rect = Rect::new(x, y, width.min(area.width), height.min(area.height));
+/// Ayuda (F1): secciones de lo esencial a lo avanzado. (teclas, qué hace)
+pub const HELP: &[(&str, &[(&str, &str)])] = &[
+    ("Empezar", &[
+        ("Alt+X", "paleta de comandos: todas las acciones por nombre"),
+        ("Ctrl+P", "abrir un archivo por nombre (archivo:42 va a la línea)"),
+        ("F7", "nuevo chat con un agente (Junie, Codex, Claude, Gemini)"),
+        ("Alt+O", "cambiar de repo; los demás siguen abiertos y corriendo"),
+        ("F1", "esta ayuda · escribe para filtrar"),
+    ]),
+    ("Editor", &[
+        ("Escribir", "edita directo, como en VS Code"),
+        ("Shift+flechas", "seleccionar (también arrastrando con el ratón) · Ctrl+A todo"),
+        ("Ctrl+C / X / V", "copiar / cortar / pegar; sin selección, la línea entera"),
+        ("Ctrl+Z / Ctrl+Y", "deshacer / rehacer"),
+        ("Ctrl+S", "guardar"),
+        ("Ctrl+F", "buscar en el archivo; Enter va al siguiente"),
+        ("Ctrl+W", "cerrar la pestaña"),
+        ("Alt+N / Alt+P", "pestaña siguiente / anterior (o Ctrl+RePág/AvPág, o clic)"),
+        ("Tab / Shift+Tab", "sangría de las líneas seleccionadas"),
+        ("Alt+V", "cambiar a estilo Vim, y volver"),
+    ]),
+    ("Código", &[
+        ("F12", "ir a la definición"),
+        ("Ctrl+Espacio", "autocompletar (también se abre tras . y ::)"),
+        ("Alt+E", "siguiente error del archivo · Alt+Shift+E el anterior"),
+    ]),
+    ("Proyecto", &[
+        ("Alt+F", "buscar texto en todo el proyecto"),
+        ("Alt+G", "git: cambios, preparar (Espacio), commit (c), descartar (d)"),
+        ("Archivos", "en el panel: n archivo nuevo · N carpeta · m renombrar · d borrar"),
+    ]),
+    ("Agentes", &[
+        ("Enter", "envía el mensaje · Esc vuelve a la lista de chats"),
+        ("@", "mencionar un archivo: su contenido va con el mensaje"),
+        ("/1, /2…", "responder cuando el agente pide permiso"),
+        ("Ctrl+D", "revisar lo que cambió el agente: aceptar o rechazar por archivo o bloque; R R deshace el turno"),
+        ("Alt+A", "mismo encargo a varios agentes, cada uno en su copia del repo; T trae el que elijas"),
+        ("Ctrl+C", "cancelar la respuesta"),
+        ("Ctrl+O", "abrir el agente en una terminal (iniciar sesión, autorizar un MCP)"),
+        ("F8 / F9", "chat siguiente / anterior"),
+        ("Rueda / ↑↓", "subir por el historial · Inicio / Fin"),
+        ("ZK.md", "reglas del proyecto: van con el primer mensaje de cada chat"),
+    ]),
+    ("Paneles", &[
+        ("Alt+1..4", "ir a chats · editor · archivos · terminal"),
+        ("Alt+h/j/k/l", "moverse entre paneles (funciona también dentro de una terminal)"),
+        ("Clic", "en un panel o en una pestaña para ir ahí"),
+        ("F2 … F5", "ocultar o mostrar cada panel · Alt+Z zoom del panel activo"),
+        ("F6", "tema de colores"),
+        ("Ctrl+B", "modo navegación: t nueva terminal · a agente · x cerrar · Esc salir"),
+        ("Ctrl+Q", "salir (avisa si hay cambios sin guardar o sesiones abiertas)"),
+    ]),
+    ("Estilo Vim (Alt+V)", &[
+        ("i a o", "escribir (INSERT) · Esc vuelve a NORMAL"),
+        ("h j k l  w b  gg G", "moverse"),
+        ("x  dd  yy  p", "borrar / copiar / pegar la línea · u deshacer"),
+    ]),
+];
 
+/// Líneas de la ayuda, filtradas por `filter` y ajustadas a `width`.
+pub fn help_lines(filter: &str, width: usize, t: &Theme) -> Vec<Line<'static>> {
+    const KEYS: usize = 20;
+    let f = filter.to_lowercase();
+    let desc_w = width.saturating_sub(KEYS + 3).max(10);
+    let mut out = vec![];
+    for (section, rows) in HELP {
+        let rows: Vec<_> = rows
+            .iter()
+            .filter(|(k, d)| f.is_empty() || k.to_lowercase().contains(&f) || d.to_lowercase().contains(&f) || section.to_lowercase().contains(&f))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(Line::from(""));
+        }
+        out.push(Line::from(Span::styled(section.to_string(), t.title_active())));
+        for (k, d) in rows {
+            // Descripción con sangría colgante: las líneas siguientes quedan bajo la primera.
+            let mut chunks: Vec<String> = vec![];
+            let mut cur = String::new();
+            for word in d.split(' ') {
+                if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > desc_w {
+                    chunks.push(std::mem::take(&mut cur));
+                }
+                if !cur.is_empty() {
+                    cur.push(' ');
+                }
+                cur.push_str(word);
+            }
+            chunks.push(cur);
+            for (i, c) in chunks.into_iter().enumerate() {
+                let key = if i == 0 { format!("  {k:<KEYS$} ") } else { " ".repeat(KEYS + 3) };
+                out.push(Line::from(vec![
+                    Span::styled(key, Style::default().fg(t.accent).bg(t.bg).add_modifier(Modifier::BOLD)),
+                    Span::styled(c, t.body()),
+                ]));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Line::from(Span::styled(format!("Nada coincide con «{filter}»"), t.muted())));
+    }
+    out
+}
+
+fn draw_help_modal(frame: &mut Frame, area: Rect, app: &mut App, t: &Theme) {
+    let width = area.width.saturating_sub(4).clamp(30, 92);
+    let height = area.height.saturating_sub(2).max(8);
+    let rect = Rect::new(area.x + (area.width.saturating_sub(width)) / 2, area.y + (area.height.saturating_sub(height)) / 2, width, height);
     frame.render_widget(Clear, rect);
-
     let block = Block::default()
-        .title(Line::from(vec![Span::styled(" ayuda ", t.title_active())]))
+        .title(Line::from(Span::styled(" Ayuda ", t.title_active())))
         .borders(Borders::ALL)
         .border_style(t.border_active())
         .style(t.surface())
-        .padding(Padding::uniform(1));
-
-    let h = |label: &'static str| Line::from(Span::styled(label, t.title_active()));
-
-    let body = Paragraph::new(vec![
-        h("Lo más rápido"),
-        Line::from("  Ctrl+P        abrir archivo por nombre (archivo:42 va a la línea)"),
-        Line::from("  Alt+O         cambiar de repo: los demás siguen abiertos y corriendo"),
-        Line::from("  Ctrl+F        buscar en el archivo · Alt+F buscar en todo el proyecto"),
-        Line::from("  Pestañas      Alt+N/P o Ctrl+RePág/AvPág · Ctrl+W cerrar · clic"),
-        Line::from("  Alt+V         editor estilo Vim / estilo VS Code"),
-        Line::from("  Alt+G         git: ver cambios, preparar, commit y descartar"),
-        Line::from("  F12           ir a la definición · Ctrl+Espacio autocompletar"),
-        Line::from("  Alt+E / Alt+Shift+E  siguiente / anterior error del archivo"),
-        Line::from("  Editor        escribe directo · Shift+flechas o arrastrar selecciona"),
-        Line::from("                Ctrl+C/X/V copiar/cortar/pegar · Ctrl+Z/Y · Ctrl+A"),
-        Line::from(""),
-        h("Chats"),
-        Line::from("  F7            nuevo chat (o clic en + Nuevo)"),
-        Line::from("  F8 / F9       chat siguiente / anterior"),
-        Line::from("  Clic          en la pestaña o en el panel para ir ahí"),
-        Line::from("  ↑↓ Enter      elegir en la lista. Puedes abrir varios del mismo."),
-        Line::from("  Enter         envía el mensaje. Esc vuelve a la lista."),
-        Line::from("  @             mencionar un archivo: su contenido va con el mensaje"),
-        Line::from("  Varios chats pueden responder a la vez (● en la lista)."),
-        Line::from("  Alt+A (o p en la lista)  mismo encargo a varios agentes, cada uno"),
-        Line::from("                en su copia del repo; T en su revisión lo trae al repo"),
-        Line::from("  Rueda ↑↓      historial · Inicio/Fin primero/último"),
-        Line::from("  Ctrl+D        revisar lo que cambió el agente: aceptar o"),
-        Line::from("                rechazar por archivo o bloque, o deshacer el turno"),
-        Line::from(""),
-        h("Moverse entre paneles (funciona SIEMPRE, también en terminal)"),
-        Line::from("  Alt+h/j/k/l   izquierda / abajo / arriba / derecha"),
-        Line::from("  Alt+1..4      agentes · editor · archivos · terminal"),
-        Line::from("  Alt+n / Alt+p pestaña siguiente / anterior   Alt+z zoom"),
-        Line::from("  Sin terminal activa: Tab / Shift+Tab, 1-4, ocultar con F2-F5"),
-        Line::from(""),
-        h("Modo navegación: Ctrl+B (se queda activo)"),
-        Line::from("  Tab / Shift+Tab / h j k l / flechas   moverse entre paneles"),
-        Line::from("  n / p   pestañas      1-4   ir a panel (y sale)"),
-        Line::from("  a nuevo agente   t nueva terminal   x cerrar   z zoom"),
-        Line::from("  PgUp / PgDn historial     Esc o Enter  salir del modo"),
-        Line::from("  F2 agentes · F3 editor · F4 archivos · F5 terminal (ocultar)"),
-        Line::from("  F6 o ,   configuración: elegir tema (el fondo sigue negro)"),
-        Line::from("  El chat es de zk. Por debajo corre tu CLI (Codex, Claude…) y se guarda."),
-        Line::from("  Si falta el comando, Enter lo instala. El texto sin enviar se guarda solo."),
-        Line::from("  Mapa del proyecto: .zk/INDEX.md   y   zk-terminal --search \"texto\""),
-        Line::from("  Ctrl+C va al proceso (para parar `npm run dev`)"),
-        Line::from("  Ctrl+S guardar   Ctrl+Q salir"),
-        Line::from(""),
-        h("Archivos (panel 3)"),
-        Line::from("  j/k ↑↓  mover    Enter/l  abrir o desplegar"),
-        Line::from("  h       plegar / ir al padre    r  refrescar"),
-        Line::from("  n / N   archivo / carpeta nueva    m  renombrar o mover    d  borrar"),
-        Line::from(""),
-        h("Editor · modo NORMAL"),
-        Line::from("  i a I A o O   entrar a INSERT (escribir)"),
-        Line::from("  h j k l  w b  0 ^ $  gg G   moverse"),
-        Line::from("  x  dd  yy  p P   borrar / copiar / pegar línea"),
-        Line::from("  u  Ctrl+R        deshacer / rehacer"),
-        Line::from("  Ctrl+D / Ctrl+U  media página"),
-        Line::from(""),
-        h("Editor · modo INSERT"),
-        Line::from("  Esc  volver a NORMAL    Tab  4 espacios"),
-        Line::from("  Shift+Tab  quitar sangría"),
-        Line::from(""),
-        Line::from(Span::styled("Esc / q / ?  cerrar", t.muted())),
-    ])
-    .block(block)
-    .wrap(Wrap { trim: false });
-
-    frame.render_widget(body, rect);
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let body_h = inner.height.saturating_sub(2) as usize;
+    let lines = help_lines(&app.help_filter, inner.width as usize, t);
+    let max = lines.len().saturating_sub(body_h);
+    app.help_scroll = app.help_scroll.min(max);
+    let shown: Vec<Line> = lines.into_iter().skip(app.help_scroll).take(body_h).collect();
+    frame.render_widget(Paragraph::new(shown).style(t.surface()), Rect::new(inner.x, inner.y, inner.width, body_h as u16));
+    let more = if app.help_scroll < max { "  ↓ hay más" } else { "" };
+    let input = if app.help_filter.is_empty() {
+        Line::from(vec![
+            Span::styled(" Buscar: ", t.muted()),
+            Span::styled("escribe para filtrar", t.muted()),
+            Span::styled(format!("   ↑↓ RePág AvPág rueda · Esc cerrar{more}"), t.muted()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" Buscar: ", t.title_active()),
+            Span::styled(app.help_filter.clone(), t.body()),
+            Span::styled(format!("   Retroceso borra · Esc cerrar{more}"), t.muted()),
+        ])
+    };
+    let foot_y = inner.y + inner.height.saturating_sub(1);
+    frame.render_widget(Paragraph::new(input).style(t.surface()), Rect::new(inner.x, foot_y, inner.width, 1));
 }
 
 fn draw_settings(frame: &mut Frame, area: Rect, sel: usize, t: &Theme) {
@@ -2288,6 +2436,68 @@ mod tests {
     }
 
     #[test]
+    fn alt_x_palette_finds_commands_and_creates_rules() {
+        let base = std::env::temp_dir().join(format!("zk-ui-palette-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut app = App::new(base.clone(), None, None, false);
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        for c in "reglas".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = screen_text(&t);
+        assert!(screen.contains("Comandos") && screen.contains("Reglas del proyecto para los agentes (ZK.md)"), "{screen}");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(base.join("ZK.md").is_file());
+        assert_eq!(app.editor.path.as_deref(), Some(base.join("ZK.md").as_path()));
+        // «git» encuentra el panel y muestra su atajo.
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        for c in "git".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen_text(&t).contains("Alt+G"));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Capturas para revisar la interfaz: `cargo test ux_screens -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn ux_screens() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let (w, h) = (
+            std::env::var("ZK_W").ok().and_then(|v| v.parse().ok()).unwrap_or(120),
+            std::env::var("ZK_H").ok().and_then(|v| v.parse().ok()).unwrap_or(32),
+        );
+        let show = |title: &str, app: &mut App| {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw(f, app)).unwrap();
+            println!("===== {title}\n{}", screen_text(&t));
+        };
+        let mut app = App::new(root.clone(), None, None, false);
+        show("inicio sin archivo", &mut app);
+        app.on_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        show("ayuda F1", &mut app);
+        for c in "pegar".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        show("ayuda filtrada «pegar»", &mut app);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.intro = true;
+        show("primera vez", &mut app);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut app = App::new(root.clone(), Some(root.join("src/finder.rs")), None, false);
+        show("archivo abierto", &mut app);
+        app.focus(Panel::Agents);
+        show("panel de chats", &mut app);
+        app.focus(Panel::Terminal);
+        show("terminal", &mut app);
+    }
+
+    #[test]
     fn agent_changes_show_in_chat_and_can_be_rejected() {
         let base = std::env::temp_dir().join(format!("zk-ui-review-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2432,7 +2642,7 @@ mod tests {
         app.on_key(key(KeyCode::F(3))); // oculta editor
         let s = screen(&mut app);
         assert!(!s.contains("Editor ·"), "el editor debería estar oculto");
-        assert!(s.contains("editor (oculto)"));
+        assert!(s.contains("ocultos: editor F3"), "{s}");
         assert!(s.contains("Archivos"));
 
         app.on_key(key(KeyCode::F(4))); // oculta archivos
@@ -2500,8 +2710,19 @@ mod tests {
         app.on_key(key(KeyCode::F(5)));
         let after = screen(&mut app);
         assert!(!after.contains("Terminal ·") && !after.contains("1:zsh"));
-        let rows = |s: &str| s.lines().filter(|l| l.contains("~")).count();
-        assert!(rows(&after) > rows(&before), "el editor gana altura");
+        let _ = (before, after);
+        let editor_h = |app: &mut App| {
+            screen(app);
+            app.zones
+                .iter()
+                .find(|z| matches!(z.kind, crate::app::ZoneKind::Panel(Panel::Editor)))
+                .map(|z| z.h)
+                .unwrap()
+        };
+        app.on_key(key(KeyCode::F(5)));
+        let with_terminal = editor_h(&mut app);
+        app.on_key(key(KeyCode::F(5)));
+        assert!(editor_h(&mut app) > with_terminal, "el editor gana altura");
     }
 
     #[test]
@@ -2693,7 +2914,7 @@ mod tests {
         term.draw(|f| draw(f, &mut app)).unwrap();
         let buf = term.backend().buffer().clone();
         assert_eq!(buf[(0, 0)].bg, Color::Rgb(0, 0, 0));
-        assert_eq!(buf[(20, 8)].bg, Color::Rgb(0, 0, 0));
+        assert_eq!(buf[(20, 24)].bg, Color::Rgb(0, 0, 0));
         let before = buf[(0, 29)].bg;
 
         app.on_key(key(KeyCode::F(6)));

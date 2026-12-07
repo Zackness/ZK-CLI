@@ -55,6 +55,8 @@ pub fn refresh(store: &Store, root: &Path) -> Result<usize, String> {
     Ok(n)
 }
 
+/// Búsqueda sobre la base central (hoy solo la usan los tests; la CLI lee `.zk/search.tsv`).
+#[cfg(test)]
 pub fn search(db: &Path, ws: i64, query: &str, limit: usize) -> Result<Vec<Hit>, String> {
     let conn = Connection::open(db).map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;

@@ -1,6 +1,6 @@
 [package]
 name = "zk-terminal"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "IDE en la terminal con agentes de IA: editor estilo VS Code, git, LSP y revisión de cambios"
 license = "PolyForm-Noncommercial-1.0.0"

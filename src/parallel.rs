@@ -111,6 +111,7 @@ pub fn remove(w: &Worktree) {
 }
 
 /// Archivos que el agente cambió en su copia desde que se creó.
+#[cfg(test)]
 pub fn changes(w: &Worktree, data_dir: &Path) -> Result<(String, Vec<crate::checkpoint::Change>), String> {
     let shadow = Shadow::open(data_dir, &w.dir)?;
     let now = shadow.snapshot("ahora")?;

@@ -31,6 +31,7 @@ fn git_text(root: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// ¿La carpeta está dentro de un repo git?
+#[cfg(test)]
 pub fn is_repo(root: &Path) -> bool {
     git_text(root, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|s| s == "true")
 }

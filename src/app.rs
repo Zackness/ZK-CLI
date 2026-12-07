@@ -60,6 +60,61 @@ pub enum Dir {
 }
 
 /// Qué hace un clic en esa zona de la pantalla.
+/// Acciones de la paleta de comandos (Alt+X).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cmd {
+    OpenFile,
+    SearchProject,
+    SwitchRepo,
+    Git,
+    Parallel,
+    NewChat,
+    Review,
+    Definition,
+    NextError,
+    Save,
+    CloseTab,
+    ToggleVim,
+    Theme,
+    NewTerminal,
+    Rules,
+    SyncRules,
+    Index,
+    Help,
+    Quit,
+}
+
+/// (nombre, atajo, acción) de cada comando de la paleta.
+pub const COMMANDS: &[(&str, &str, Cmd)] = &[
+    ("Abrir archivo", "Ctrl+P", Cmd::OpenFile),
+    ("Buscar en todo el proyecto", "Alt+F", Cmd::SearchProject),
+    ("Cambiar de repo", "Alt+O", Cmd::SwitchRepo),
+    ("Git: ver cambios, preparar y commit", "Alt+G", Cmd::Git),
+    ("Mismo encargo a varios agentes", "Alt+A", Cmd::Parallel),
+    ("Nuevo chat con un agente", "F7", Cmd::NewChat),
+    ("Revisar cambios del agente (chat abierto)", "Ctrl+D", Cmd::Review),
+    ("Ir a la definición", "F12", Cmd::Definition),
+    ("Siguiente error del archivo", "Alt+E", Cmd::NextError),
+    ("Guardar archivo", "Ctrl+S", Cmd::Save),
+    ("Cerrar pestaña", "Ctrl+W", Cmd::CloseTab),
+    ("Editor estilo Vim / estilo VS Code", "Alt+V", Cmd::ToggleVim),
+    ("Cambiar tema", "F6", Cmd::Theme),
+    ("Nueva terminal", "Ctrl+B t", Cmd::NewTerminal),
+    ("Reglas del proyecto para los agentes (ZK.md)", "", Cmd::Rules),
+    ("Generar AGENTS.md, CLAUDE.md y GEMINI.md desde ZK.md", "", Cmd::SyncRules),
+    ("Actualizar el mapa del proyecto (.zk/INDEX.md)", "", Cmd::Index),
+    ("Ayuda: todos los atajos", "F1", Cmd::Help),
+    ("Salir", "Ctrl+Q", Cmd::Quit),
+];
+
+fn command_item(label: &str, keys: &str) -> String {
+    if keys.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label}  ·  {keys}")
+    }
+}
+
 /// Agentes que pueden trabajar en paralelo (los que zk maneja como chat propio).
 pub const PARALLEL_AGENTS: &[&str] = &["junie", "codex", "claude", "gemini"];
 
@@ -120,6 +175,8 @@ pub enum ZoneKind {
     NewTerm,
     OpenChat(i64),
     PickPreset(usize),
+    /// «Mismo encargo a varios agentes» en la lista de chats.
+    Parallel,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -194,6 +251,11 @@ pub struct App {
     pub completion: Option<CompletionUi>,
     /// Posición en pantalla del cursor del editor (para el autocompletado).
     pub editor_cursor: Option<(u16, u16)>,
+    /// Tarjeta de bienvenida de la primera vez que se abre la app.
+    pub intro: bool,
+    /// Texto con que se filtra la ayuda (F1) y su desplazamiento.
+    pub help_filter: String,
+    pub help_scroll: usize,
     /// Panel de git abierto (Alt+G).
     pub git: Option<crate::git::GitPanel>,
     /// Rama actual del repo (None si no es un repo de git).
@@ -355,6 +417,9 @@ impl App {
             lsp_seen: (None, 0, Instant::now()),
             completion: None,
             editor_cursor: None,
+            intro: !cfg!(test) && crate::persist::pref("intro").as_deref() != Some("1"),
+            help_filter: String::new(),
+            help_scroll: 0,
             git: None,
             branch: None,
             prompt: None,
@@ -720,6 +785,7 @@ impl App {
     }
 
     /// Hay algún chat respondiendo.
+    #[cfg(test)]
     pub fn chat_busy(&self) -> bool {
         !self.chat_jobs.is_empty()
     }
@@ -987,7 +1053,11 @@ impl App {
             .iter()
             .map(|m| (m.role.clone(), m.body.clone()))
             .collect();
-        let with_files = crate::chat::attach_mentions(&self.tree.root, &text);
+        let mut with_files = crate::chat::attach_mentions(&self.tree.root, &text);
+        // Primer mensaje del chat: van las reglas del proyecto (ZK.md), si las hay.
+        if session.is_none() && !prior.iter().any(|(role, _)| role == "user") {
+            with_files = crate::rules::with_rules(&self.tree.root, &with_files);
+        }
         let prompt = crate::chat::compose_prompt(&prior, &with_files, session.is_some());
         self.chats[idx].messages.push(crate::persist::StoredMsg {
             role: "user".into(),
@@ -1084,6 +1154,15 @@ impl App {
         }
         if self.open_chat != Some(id) {
             self.notice = format!("«{title}» terminó de responder");
+        }
+        let usage = (!result.usage.is_empty()).then(|| result.usage.to_body());
+        if let Some(body) = &usage {
+            if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
+                c.messages.push(crate::persist::StoredMsg { role: "usage".into(), body: body.clone() });
+            }
+            if let Some(st) = &self.store {
+                st.chat_message(id, "usage", body);
+            }
         }
         if let Some(st) = &self.store {
             st.chat_message(id, role, &result.text);
@@ -1425,7 +1504,6 @@ impl App {
                     }
                 }
                 crate::lsp::Event::NotFound(msg) => self.notice = msg,
-                crate::lsp::Event::Status(s) => self.notice = s,
                 crate::lsp::Event::Completions { path, line, items } => {
                     if self.editor.path.as_ref() == Some(&path) && self.editor.cy == line && !items.is_empty() {
                         let start = self.editor.word_start();
@@ -1755,7 +1833,11 @@ impl App {
             g.scroll = (g.scroll as isize - delta as isize).max(0) as usize;
             return;
         }
-        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() || self.parallel.is_some() {
+        if self.show_help {
+            self.help_scroll = (self.help_scroll as isize - delta as isize).max(0) as usize;
+            return;
+        }
+        if self.intro || self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() || self.parallel.is_some() {
             return;
         }
         let panel = self
@@ -1789,7 +1871,7 @@ impl App {
 
     /// Clic izquierdo: enfoca el panel, cambia de chat o abre el menú de nuevo chat.
     pub fn on_click(&mut self, x: u16, y: u16) {
-        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() || self.parallel.is_some() {
+        if self.intro || self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() || self.parallel.is_some() {
             return;
         }
         if self.editor_click(x, y, false) {
@@ -1825,6 +1907,7 @@ impl App {
             ZoneKind::NewTerm => self.spawn_shell(),
             ZoneKind::OpenChat(id) => self.enter_chat(id),
             ZoneKind::PickPreset(i) => self.spawn_agent(i),
+            ZoneKind::Parallel => self.open_parallel(),
         }
     }
 
@@ -1934,13 +2017,37 @@ impl App {
         self.editor.message.clear();
         self.notice.clear();
 
-        // Ayuda modal
+        // Primera vez: cualquier tecla cierra la bienvenida (F1 abre la ayuda).
+        if self.intro {
+            self.intro = false;
+            crate::persist::set_pref("intro", "1");
+            if key.code == KeyCode::F(1) {
+                self.show_help = true;
+            }
+            return;
+        }
+
+        // Ayuda: escribir filtra, flechas desplazan, Esc o F1 cierran.
         if self.show_help {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1)
-            ) {
-                self.show_help = false;
+            match key.code {
+                KeyCode::Esc | KeyCode::F(1) => {
+                    self.show_help = false;
+                    self.help_filter.clear();
+                    self.help_scroll = 0;
+                }
+                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Down => self.help_scroll += 1,
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.help_scroll += 10,
+                KeyCode::Backspace => {
+                    self.help_filter.pop();
+                    self.help_scroll = 0;
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    self.help_filter.push(c);
+                    self.help_scroll = 0;
+                }
+                _ => {}
             }
             return;
         }
@@ -1980,6 +2087,15 @@ impl App {
                 return; // Alt+F con la búsqueda ya abierta: nada.
             }
             self.psearch_key(key);
+            return;
+        }
+
+        // Ctrl+Shift+P (si la terminal lo distingue de Ctrl+P) = paleta de comandos.
+        if ctrl
+            && (key.code == KeyCode::Char('P')
+                || (key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::SHIFT)))
+        {
+            self.open_palette();
             return;
         }
 
@@ -2253,6 +2369,72 @@ impl App {
         self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Files, files, pinned));
     }
 
+    fn open_palette(&mut self) {
+        let items = COMMANDS.iter().map(|(l, k, _)| command_item(l, k)).collect();
+        self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Commands, items, vec![]));
+    }
+
+    pub fn run_command(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::OpenFile => self.open_file_picker(),
+            Cmd::SearchProject => self.open_project_search(),
+            Cmd::SwitchRepo => self.open_repo_picker(),
+            Cmd::Git => self.open_git(),
+            Cmd::Parallel => self.open_parallel(),
+            Cmd::NewChat => self.open_launcher(),
+            Cmd::Review => {
+                if self.open_chat.is_none() {
+                    self.notice = "Abre un chat para revisar lo que cambió su agente".into();
+                } else {
+                    self.open_review();
+                }
+            }
+            Cmd::Definition => self.goto_definition(),
+            Cmd::NextError => self.next_diag(1),
+            Cmd::Save => {
+                self.editor.save();
+                if let Some(p) = self.editor.path.clone() {
+                    self.lsp.saved(&p);
+                }
+            }
+            Cmd::CloseTab => self.close_editor_tab(),
+            Cmd::ToggleVim => self.toggle_vim(),
+            Cmd::Theme => self.open_settings(),
+            Cmd::NewTerminal => self.spawn_shell(),
+            Cmd::Rules => {
+                let path = self.tree.root.join(crate::rules::FILE);
+                if !path.exists() {
+                    if let Err(e) = std::fs::write(&path, crate::rules::TEMPLATE) {
+                        self.notice = format!("No se pudo crear ZK.md: {e}");
+                        return;
+                    }
+                    self.tree.refresh();
+                }
+                self.open_file(path);
+                self.notice = "ZK.md va con el primer mensaje de cada chat · paleta: «Generar AGENTS.md…» para los demás archivos".into();
+            }
+            Cmd::SyncRules => match crate::rules::sync(&self.tree.root) {
+                Ok((wrote, kept)) => {
+                    self.tree.refresh();
+                    let mut n = format!("Escritos: {}", if wrote.is_empty() { "ninguno".into() } else { wrote.join(", ") });
+                    if !kept.is_empty() {
+                        n.push_str(&format!(" · sin tocar (tienen contenido propio): {}", kept.join(", ")));
+                    }
+                    self.notice = n;
+                    let paths: Vec<PathBuf> = wrote.iter().map(|w| self.tree.root.join(w)).collect();
+                    self.reload_files(&paths);
+                }
+                Err(e) => self.notice = e,
+            },
+            Cmd::Index => {
+                self.start_index();
+                self.notice = "Actualizando el mapa del proyecto en segundo plano…".into();
+            }
+            Cmd::Help => self.show_help = true,
+            Cmd::Quit => self.request_quit(),
+        }
+    }
+
     fn open_mention_picker(&mut self) {
         let files = crate::finder::list_files(&self.tree.root);
         if !files.is_empty() {
@@ -2323,6 +2505,12 @@ impl App {
                             if self.editor.path.as_ref() == Some(&self.tree.root.join(&rel)) {
                                 self.editor.set_cursor(n - 1, 0);
                             }
+                        }
+                    }
+                    crate::finder::PickKind::Commands => {
+                        let cmd = chosen.and_then(|c| COMMANDS.iter().find(|(l, k, _)| command_item(l, k) == c));
+                        if let Some((_, _, cmd)) = cmd {
+                            self.run_command(*cmd);
                         }
                     }
                     crate::finder::PickKind::Mention => {
@@ -2493,6 +2681,7 @@ impl App {
             KeyCode::Char('f') => self.open_project_search(),
             KeyCode::Char('g') => self.open_git(),
             KeyCode::Char('a') => self.open_parallel(),
+            KeyCode::Char('x') => self.open_palette(),
             KeyCode::Char('e') => self.next_diag(1),
             KeyCode::Char('E') => self.next_diag(-1),
             _ => return false,

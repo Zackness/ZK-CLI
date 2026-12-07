@@ -185,6 +185,8 @@ pub enum PickKind {
     Repos,
     /// Archivo para mencionar en el chat (`@`).
     Mention,
+    /// Acciones de la app (paleta de comandos).
+    Commands,
 }
 
 /// Selector con búsqueda (ventana flotante).

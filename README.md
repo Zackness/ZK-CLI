@@ -65,6 +65,7 @@ Lo copiado llega también al portapapeles del sistema (OSC 52: Windows Terminal,
 
 | Atajo | Acción |
 |---|---|
+| **Alt+X** | paleta de comandos: todas las acciones por nombre (o Ctrl+Shift+P) |
 | **Ctrl+P** | abrir un archivo por nombre (`archivo:42` va a la línea) |
 | **Alt+F** | buscar texto en todo el proyecto |
 | **Alt+O** | cambiar de repo: los demás siguen abiertos y corriendo |
@@ -106,6 +107,8 @@ F7 abre un chat con **Junie, Codex, Claude Code o Gemini CLI**. Cada uno corre p
 - **Mismo encargo a varios agentes (Alt+A)**: eliges 2 o 3 agentes y escribes el encargo una vez. Cada uno trabaja en su propia copia del repo (`git worktree`, con tus cambios sin commit incluidos), sin pisarse. Revisas lo que hizo cada uno con Ctrl+D y, en la revisión, **T** trae al repo los cambios del que te convenza. Cerrar su chat borra la copia.
 - **Ctrl+D revisa lo que cambió el agente** en ese turno: diff por archivo, aceptar o rechazar por archivo o por bloque, o deshacer el turno completo. Funciona con cualquier agente y no toca tu `.git`.
 - La conversación se guarda; al volver a abrir el repo sigue ahí.
+- La lista de chats muestra los **tokens y el costo** de cada chat cuando el agente los informa.
+- **Reglas del proyecto en `ZK.md`**: lo que escribas ahí va con el primer mensaje de cada chat, a cualquier agente. Desde la paleta (Alt+X) se crea el archivo y se generan `AGENTS.md`, `CLAUDE.md` y `GEMINI.md` a partir de él (sin tocar los que tengan contenido propio).
 - Ctrl+O abre el agente en una terminal (para iniciar sesión o autorizar un servidor MCP).
 
 Cada agente se instala aparte, con su propia cuenta. Si falta, zk-terminal ofrece instalarlo.

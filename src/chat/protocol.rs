@@ -117,6 +117,7 @@ pub(super) struct Engine<'a> {
     file_changes: std::collections::HashMap<String, String>,
     steps: std::collections::HashSet<String>,
     models: Option<Vec<String>>,
+    pub usage: super::Usage,
 }
 impl<'a> Engine<'a> {
     pub fn new(
@@ -143,6 +144,7 @@ impl<'a> Engine<'a> {
             file_changes: Default::default(),
             steps: Default::default(),
             models: None,
+            usage: Default::default(),
         }
     }
     pub fn first(&self) -> Value {
@@ -397,6 +399,9 @@ impl<'a> Engine<'a> {
                 }])
             }
             Some(3) if !codex => {
+                let u = &r["usage"];
+                self.usage.input = u["inputTokens"].as_u64().unwrap_or(0);
+                self.usage.output = u["outputTokens"].as_u64().unwrap_or(0);
                 self.finished = true;
                 Ok(vec![])
             }
@@ -408,6 +413,11 @@ impl<'a> Engine<'a> {
             "session/update" => {
                 let u = &p["update"];
                 match field(u, "sessionUpdate") {
+                    "usage_update" => {
+                        if let Some(c) = u.pointer("/cost/amount").and_then(Value::as_f64) {
+                            self.usage.cost = Some(c);
+                        }
+                    }
                     "agent_message_chunk" if self.prompting => {
                         self.item(field(u, "messageId"));
                         self.delta(field(&u["content"], "text"))
@@ -481,6 +491,13 @@ impl<'a> Engine<'a> {
                 }
             }
             "item/commandExecution/outputDelta" => self.status(field(p, "delta").trim_end()),
+            "thread/tokenUsage/updated" => {
+                let tu = &p["tokenUsage"];
+                let last = if tu["last"].is_object() { &tu["last"] } else { &tu["total"] };
+                let n = |k: &str| last[k].as_u64().unwrap_or(0);
+                self.usage.input += n("inputTokens");
+                self.usage.output += n("outputTokens") + n("reasoningOutputTokens");
+            }
             "turn/completed" => {
                 let t = &p["turn"];
                 if field(t, "status") == "failed" {
@@ -669,6 +686,11 @@ impl<'a> Engine<'a> {
                 let _ = self.ui.send(Event::Resolved(v["request_id"].clone()));
             }
             "result" => {
+                let u = &v["usage"];
+                let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                self.usage.input = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+                self.usage.output = n("output_tokens");
+                self.usage.cost = v["total_cost_usd"].as_f64();
                 let s = field(v, "result");
                 if v["is_error"] == true {
                     return Err(if s.is_empty() {

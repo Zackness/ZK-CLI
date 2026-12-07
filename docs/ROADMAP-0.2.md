@@ -11,14 +11,14 @@ Hoy solo un chat responde a la vez. En la 0.2.0, Junie puede estar revisando el 
 ## 3. Agentes en paralelo: «mismo encargo, varios agentes» ✅
 Mandar un mismo pedido a 2 o 3 agentes. Cada uno trabaja en su propia copia del repo (`git worktree`), sin pisarse. Al terminar, una vista compara sus cambios lado a lado y aplicas el que prefieras (o partes de cada uno) con la revisión que ya existe (Ctrl+D).
 
-## 4. Reglas del proyecto en un solo archivo
-Un `.zk/rules.md` que zk-terminal entrega a cualquier agente, en vez de mantener AGENTS.md, CLAUDE.md y GEMINI.md por separado (se pueden generar desde ese archivo).
+## 4. Reglas del proyecto en un solo archivo ✅
+`ZK.md` en la raíz (se versiona; `.zk/` no). Va con el primer mensaje de cada chat y genera AGENTS.md, CLAUDE.md y GEMINI.md sin pisar los que tengan contenido propio.
 
-## 5. Uso y costo
+## 5. Uso y costo ✅
 Tokens y costo por chat y por agente, cuando el agente los informa (Junie, Claude y Codex lo hacen), visibles en la lista de chats.
 
-## 6. Paleta de comandos
-Ctrl+Shift+P (o Alt+P en terminales que no la distingan): todas las acciones por nombre, con su atajo al lado. Facilita descubrir lo que hace la app.
+## 6. Paleta de comandos ✅
+Alt+X (o Ctrl+Shift+P en terminales que lo distingan): todas las acciones por nombre, con su atajo al lado. Facilita descubrir lo que hace la app.
 
 ## Fuera de la 0.2.0
 Depurador, extensiones, vista previa de Markdown, modo por API directa con clave propia (queda para la 0.3.0).

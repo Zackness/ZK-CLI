@@ -6,7 +6,7 @@
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -169,7 +169,6 @@ pub enum Event {
     Goto(PathBuf, usize, usize),
     NotFound(String),
     Completions { path: PathBuf, line: usize, items: Vec<Completion> },
-    Status(String),
 }
 
 enum Pending {

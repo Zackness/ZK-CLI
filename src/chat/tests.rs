@@ -267,6 +267,7 @@ fn visible_chat_displays_live_text_and_requires_a_numbered_reply() {
             session: Some("s".into()),
             failed: false,
             checkpoint: None,
+            usage: Default::default(),
         }))
         .unwrap();
     assert!(app.poll_chat());
@@ -349,7 +350,7 @@ fn live_turn() {
         }
         match poll {
             Poll::Done(r) => {
-                println!("FIN failed={} session={:?} fotos={:?}\n{}", r.failed, r.session, r.checkpoint, r.text);
+                println!("FIN failed={} session={:?} fotos={:?} uso={:?}\n{}", r.failed, r.session, r.checkpoint, r.usage, r.text);
                 assert!(!r.failed);
                 break;
             }
@@ -378,4 +379,28 @@ fn mentions_attach_file_contents_with_limits() {
     assert_eq!(attach_mentions(&d, "sin menciones"), "sin menciones");
     assert!(mentions(&d, "@../fuera").is_empty());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn usage_is_read_from_each_protocol_and_summed() {
+    let (tx, _rx) = mpsc::channel();
+    let mut e = Engine::new(Mode::Junie, Path::new("/tmp"), "x", None, &tx);
+    e.receive(&json!({"id":2,"result":{"sessionId":"s"}})).unwrap();
+    e.receive(&json!({"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","cost":{"amount":0.25}}}})).unwrap();
+    e.receive(&json!({"id":3,"result":{"usage":{"inputTokens":1000,"outputTokens":200}}})).unwrap();
+    assert_eq!(e.usage, Usage { input: 1000, output: 200, cost: Some(0.25) });
+
+    let mut c = Engine::new(Mode::Claude, Path::new("/tmp"), "x", None, &tx);
+    c.receive(&json!({"type":"result","result":"ok","total_cost_usd":0.5,"usage":{"input_tokens":10,"cache_read_input_tokens":90,"output_tokens":5}})).unwrap();
+    assert_eq!(c.usage, Usage { input: 100, output: 5, cost: Some(0.5) });
+
+    let mut x = Engine::new(Mode::Codex, Path::new("/tmp"), "x", None, &tx);
+    x.receive(&json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":7,"outputTokens":3}}}})).unwrap();
+    assert_eq!((x.usage.input, x.usage.output), (7, 3));
+
+    let bodies = [e.usage.to_body(), c.usage.to_body(), x.usage.to_body()];
+    let total = total_usage(bodies.iter().map(String::as_str));
+    assert_eq!(total, Usage { input: 1107, output: 208, cost: Some(0.75) });
+    assert_eq!(total.label(), "1.3 k tokens · $0.75");
+    assert_eq!(Usage { input: 12, output: 3, cost: Some(0.0) }.label(), "15 tokens");
 }

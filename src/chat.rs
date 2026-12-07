@@ -11,12 +11,62 @@ use crate::agents::resolve_bin;
 use protocol::{Engine, Mode};
 use serde_json::Value;
 
+/// Tokens y costo de un turno, cuando el agente los informa.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    /// Dólares, si el agente informa el costo.
+    pub cost: Option<f64>,
+}
+
+impl Usage {
+    pub fn is_empty(&self) -> bool {
+        self.input == 0 && self.output == 0 && self.cost.is_none()
+    }
+    pub fn to_body(&self) -> String {
+        serde_json::json!({"input":self.input,"output":self.output,"cost":self.cost}).to_string()
+    }
+    pub fn from_body(body: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(body).ok()?;
+        Some(Self { input: v["input"].as_u64()?, output: v["output"].as_u64().unwrap_or(0), cost: v["cost"].as_f64() })
+    }
+    /// «12,3 k tokens · $0.04» (el costo solo si se informó).
+    pub fn label(&self) -> String {
+        let t = self.input + self.output;
+        let tokens = if t >= 1_000_000 {
+            format!("{:.1} M tokens", t as f64 / 1e6)
+        } else if t >= 1000 {
+            format!("{:.1} k tokens", t as f64 / 1e3)
+        } else {
+            format!("{t} tokens")
+        };
+        match self.cost {
+            Some(c) if c > 0.0 => format!("{tokens} · ${c:.2}"),
+            _ => tokens,
+        }
+    }
+}
+
+/// Suma del uso de todos los turnos de un chat (mensajes de rol `usage`).
+pub fn total_usage<'a>(bodies: impl Iterator<Item = &'a str>) -> Usage {
+    bodies.filter_map(Usage::from_body).fold(Usage::default(), |a, u| Usage {
+        input: a.input + u.input,
+        output: a.output + u.output,
+        cost: match (a.cost, u.cost) {
+            (None, None) => None,
+            (x, y) => Some(x.unwrap_or(0.0) + y.unwrap_or(0.0)),
+        },
+    })
+}
+
 pub struct TurnResult {
     pub text: String,
     pub session: Option<String>,
     pub failed: bool,
     /// Fotos del proyecto antes y después del turno, si el agente cambió archivos.
     pub checkpoint: Option<(String, String)>,
+    pub usage: Usage,
 }
 pub struct Choice {
     pub label: String,
@@ -175,6 +225,7 @@ pub fn start(
                 session: session.or_else(|| Some("test-session".into())),
                 failed: false,
                 checkpoint: None,
+                usage: Usage::default(),
             }
         } else if let Some(mode) = Mode::for_agent(&agent) {
             let mut cmd = Command::new(resolve_bin(&agent));
@@ -186,6 +237,7 @@ pub fn start(
                 failed: true,
                 session,
                 checkpoint: None,
+                usage: Usage::default(),
             }
         };
         if let (Some(s), Some(b)) = (&shadow, before) {
@@ -332,6 +384,7 @@ fn execute(
         session: state.session,
         failed: result.is_err(),
         checkpoint: None,
+        usage: state.usage,
     }
 }
 
