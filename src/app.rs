@@ -150,7 +150,8 @@ pub struct App {
     pub chat_lines: usize,
     /// El panel de agentes muestra un PTY (instalador), no el chat.
     pub show_agent_pty: bool,
-    pub(crate) chat_job: Option<crate::chat::Running>,
+    /// Turnos de chat en marcha (varios chats pueden responder a la vez).
+    pub(crate) chat_jobs: Vec<crate::chat::Running>,
     /// Repo sombra para los puntos de restauración (se crea al primer turno).
     shadow: Option<crate::checkpoint::Shadow>,
     /// Revisión de cambios abierta (Ctrl+D en el chat).
@@ -325,7 +326,7 @@ impl App {
             chat_scroll: 0,
             chat_lines: 0,
             show_agent_pty: false,
-            chat_job: None,
+            chat_jobs: Vec::new(),
             shadow: None,
             review: None,
             vim,
@@ -661,7 +662,7 @@ impl App {
 
     /// Cierre ordenado: guarda todo y espera a que esté en disco.
     pub fn finish(&mut self) {
-        if let Some(job) = &self.chat_job {
+        for job in &self.chat_jobs {
             job.cancel();
         }
         let Some(store) = self.store.clone() else { return };
@@ -700,8 +701,18 @@ impl App {
             || (self.active_panel == Panel::Agents && self.open_chat.is_some() && !self.show_agent_pty)
     }
 
+    /// Hay algún chat respondiendo.
     pub fn chat_busy(&self) -> bool {
-        self.chat_job.is_some()
+        !self.chat_jobs.is_empty()
+    }
+
+    /// Turno en marcha de ese chat, si lo hay.
+    pub fn job(&self, chat_id: i64) -> Option<&crate::chat::Running> {
+        self.chat_jobs.iter().find(|j| j.chat_id == chat_id)
+    }
+
+    fn job_mut(&mut self, chat_id: i64) -> Option<&mut crate::chat::Running> {
+        self.chat_jobs.iter_mut().find(|j| j.chat_id == chat_id)
     }
 
     pub fn pty(&self, p: Panel) -> &Terminals {
@@ -927,10 +938,14 @@ impl App {
 
     fn send_chat(&mut self) {
         let Some(id) = self.open_chat else { return };
-        if let Some(job) = &mut self.chat_job {
-            if job.chat_id == id && !job.questions.is_empty() {
+        if let Some(asking) = self.job(id).map(|j| !j.questions.is_empty()) {
+            if asking {
                 let choice = self.composer.trim().strip_prefix('/').and_then(|n| n.parse::<usize>().ok()).and_then(|n| n.checked_sub(1));
-                if choice.is_some_and(|index| job.choose(index)) {
+                let sent = match (choice, self.job_mut(id)) {
+                    (Some(index), Some(job)) => job.choose(index),
+                    _ => false,
+                };
+                if sent {
                     self.composer.clear();
                     self.touch_composer();
                     self.notice = "Respuesta enviada al agente".into();
@@ -954,7 +969,8 @@ impl App {
             .iter()
             .map(|m| (m.role.clone(), m.body.clone()))
             .collect();
-        let prompt = crate::chat::compose_prompt(&prior, &text, session.is_some());
+        let with_files = crate::chat::attach_mentions(&self.tree.root, &text);
+        let prompt = crate::chat::compose_prompt(&prior, &with_files, session.is_some());
         self.chats[idx].messages.push(crate::persist::StoredMsg {
             role: "user".into(),
             body: text.clone(),
@@ -976,25 +992,42 @@ impl App {
         }
         let cwd = self.tree.root.clone();
         let shadow = self.checkpoints();
-        self.chat_job = Some(crate::chat::start(id, &agent, cwd, prompt, session, shadow));
+        self.chat_jobs.push(crate::chat::start(id, &agent, cwd, prompt, session, shadow));
         let label = preset.unwrap_or("el agente");
         self.notice = format!("{label} está respondiendo — la conversación ya quedó guardada");
     }
 
     pub fn poll_chat(&mut self) -> bool {
-        let Some(job) = &mut self.chat_job else { return false };
-        let result = match job.poll() {
-            crate::chat::Poll::Pending => return false,
-            crate::chat::Poll::Changed => return true,
-            crate::chat::Poll::Done(r) => r,
-            crate::chat::Poll::Gone => {
-                self.chat_job = None;
-                return true;
+        let mut changed = false;
+        let mut done = vec![];
+        let mut i = 0;
+        while i < self.chat_jobs.len() {
+            match self.chat_jobs[i].poll() {
+                crate::chat::Poll::Pending => i += 1,
+                crate::chat::Poll::Changed => {
+                    changed = true;
+                    i += 1;
+                }
+                crate::chat::Poll::Done(r) => {
+                    let id = self.chat_jobs.remove(i).chat_id;
+                    done.push((id, r));
+                    changed = true;
+                }
+                crate::chat::Poll::Gone => {
+                    self.chat_jobs.remove(i);
+                    changed = true;
+                }
             }
-        };
-        let id = job.chat_id;
-        self.chat_job = None;
-        let Some(c) = self.chats.iter_mut().find(|c| c.id == id) else { return true };
+        }
+        for (id, r) in done {
+            self.finish_turn(id, r);
+        }
+        changed
+    }
+
+    /// Guarda la respuesta de un turno terminado y el resumen de cambios, si los hubo.
+    fn finish_turn(&mut self, id: i64, result: crate::chat::TurnResult) {
+        let Some(c) = self.chats.iter_mut().find(|c| c.id == id) else { return };
         if let Some(sid) = &result.session {
             c.cli_session = Some(sid.clone());
         }
@@ -1021,6 +1054,9 @@ impl App {
                 self.notice = "El agente cambió archivos · Ctrl+D para revisar".into();
             }
         }
+        if self.open_chat != Some(id) {
+            self.notice = format!("«{title}» terminó de responder");
+        }
         if let Some(st) = &self.store {
             st.chat_message(id, role, &result.text);
             if let Some(body) = &summary {
@@ -1029,7 +1065,6 @@ impl App {
             st.upsert_chat(id, &agent, &title, session.as_deref(), &draft);
             st.flush();
         }
-        true
     }
 
     #[cfg(test)]
@@ -1641,11 +1676,8 @@ impl App {
             self.composer.clear();
             self.draft_saved.clear();
         }
-        if self.chat_job.as_ref().is_some_and(|j| j.chat_id == id) {
-            if let Some(job) = &self.chat_job {
-                job.cancel();
-            }
-            self.chat_job = None;
+        if let Some(pos) = self.chat_jobs.iter().position(|j| j.chat_id == id) {
+            self.chat_jobs.remove(pos).cancel();
         }
         if let Some(st) = &self.store {
             st.chat_close(id);
@@ -1674,7 +1706,7 @@ impl App {
 
     /// Terminales, agentes y turnos de chat en marcha en este repo.
     pub fn sessions_alive(&self) -> usize {
-        self.terms.alive() + self.agents.alive() + usize::from(self.chat_job.is_some())
+        self.terms.alive() + self.agents.alive() + self.chat_jobs.len()
     }
 
     fn request_quit(&mut self) {
@@ -2027,6 +2059,14 @@ impl App {
         self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Files, files, pinned));
     }
 
+    fn open_mention_picker(&mut self) {
+        let files = crate::finder::list_files(&self.tree.root);
+        if !files.is_empty() {
+            let pinned = self.recent_files.clone();
+            self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Mention, files, pinned));
+        }
+    }
+
     fn open_repo_picker(&mut self) {
         let mut items: Vec<String> = self.open_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         for r in crate::persist::recent_workspaces(&crate::persist::default_db_path(), 60) {
@@ -2089,6 +2129,13 @@ impl App {
                             if self.editor.path.as_ref() == Some(&self.tree.root.join(&rel)) {
                                 self.editor.set_cursor(n - 1, 0);
                             }
+                        }
+                    }
+                    crate::finder::PickKind::Mention => {
+                        if let Some(rel) = chosen {
+                            self.composer.push_str(&rel);
+                            self.composer.push(' ');
+                            self.touch_composer();
                         }
                     }
                     crate::finder::PickKind::Repos => {
@@ -2366,11 +2413,9 @@ impl App {
             return;
         }
         if ctrl && matches!(key.code, KeyCode::Char('c')) {
-            if let Some(job) = &self.chat_job {
-                if self.open_chat == Some(job.chat_id) {
-                    job.cancel();
-                    self.notice = "cancelando…".into();
-                }
+            if let Some(job) = self.open_chat.and_then(|id| self.job(id)) {
+                job.cancel();
+                self.notice = "cancelando…".into();
             }
             return;
         }
@@ -2387,6 +2432,11 @@ impl App {
             KeyCode::Char(c) if !ctrl => {
                 self.composer.push(c);
                 self.touch_composer();
+                // `@` al inicio de una palabra: elegir un archivo para mencionarlo.
+                let at_word = self.composer.len() == 1 || self.composer[..self.composer.len() - 1].ends_with(char::is_whitespace);
+                if c == '@' && at_word {
+                    self.open_mention_picker();
+                }
             }
             KeyCode::Up => self.scroll_chat(1),
             KeyCode::Down => self.scroll_chat(-1),
@@ -2747,6 +2797,65 @@ mod tests {
         let app = App::new(dir.clone(), None, Some(store), true);
         assert_eq!(app.theme.id, "ambar");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn two_chats_answer_at_the_same_time() {
+        let dir = tmp("paralelo");
+        let mut app = App::new(dir.clone(), None, None, false);
+        for (id, agent) in [(1, "junie"), (2, "codex")] {
+            app.chats.push(StoredChat {
+                id,
+                agent: agent.into(),
+                title: format!("chat {id}"),
+                cli_session: None,
+                draft: String::new(),
+                messages: vec![],
+            });
+        }
+        for id in [1, 2] {
+            app.open_chat = Some(id);
+            app.composer = format!("hola {id}");
+            app.send_chat();
+        }
+        assert_eq!(app.chat_jobs.len(), 2, "el segundo no espera al primero");
+        let t0 = Instant::now();
+        while app.chat_busy() {
+            app.poll_chat();
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for c in &app.chats {
+            assert_eq!(c.messages.last().unwrap().body, format!("eco:hola {}", c.id));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn at_sign_in_chat_mentions_a_file() {
+        let dir = tmp("mencion");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn x() {}").unwrap();
+        let mut app = App::new(dir.clone(), None, None, false);
+        app.chats.push(StoredChat { id: 9, agent: "junie".into(), title: "t".into(), cli_session: None, draft: String::new(), messages: vec![] });
+        app.open_chat = Some(9);
+        app.focus(Panel::Agents);
+        for c in "mira @".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(app.picker.as_ref().map(|p| p.kind), Some(crate::finder::PickKind::Mention)));
+        for c in "lib".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.composer, "mira @src/lib.rs ");
+        // Un correo no abre el buscador.
+        app.composer.clear();
+        for c in "a@b".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        assert!(app.picker.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

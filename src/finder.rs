@@ -183,6 +183,8 @@ pub enum PickKind {
     Files,
     /// Repos recientes o abiertos (Alt+O).
     Repos,
+    /// Archivo para mencionar en el chat (`@`).
+    Mention,
 }
 
 /// Selector con búsqueda (ventana flotante).

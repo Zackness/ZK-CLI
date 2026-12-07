@@ -101,6 +101,8 @@ Archivos cambiados con su diff, preparar (Espacio), preparar todo (a), commit (c
 
 F7 abre un chat con **Junie, Codex, Claude Code o Gemini CLI**. Cada uno corre por debajo y zk-terminal muestra su respuesta en vivo, sus pasos (`● cargo check`) y sus pedidos de permiso (responde con `/1`, `/2`…).
 
+- **`@archivo`** en el mensaje abre el buscador; el contenido del archivo viaja con el mensaje.
+- **Varios chats responden a la vez**: Junie con el backend y Codex con el frontend, cada uno en su chat (● en la lista).
 - **Ctrl+D revisa lo que cambió el agente** en ese turno: diff por archivo, aceptar o rechazar por archivo o por bloque, o deshacer el turno completo. Funciona con cualquier agente y no toca tu `.git`.
 - La conversación se guarda; al volver a abrir el repo sigue ahí.
 - Ctrl+O abre el agente en una terminal (para iniciar sesión o autorizar un servidor MCP).

@@ -335,6 +335,53 @@ fn execute(
     }
 }
 
+/// Rutas mencionadas con `@ruta` que existen como archivo dentro de `root`.
+pub fn mentions(root: &Path, text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let Some(p) = word.strip_prefix('@') else { continue };
+        let p = p.trim_end_matches([',', '.', ';', ':', ')', '?', '!']);
+        if p.is_empty() || p.contains("..") || out.iter().any(|x| x == p) {
+            continue;
+        }
+        if root.join(p).is_file() {
+            out.push(p.to_owned());
+        }
+    }
+    out
+}
+
+/// Agrega al mensaje el contenido de los archivos mencionados (`@ruta`), con límites
+/// para no llenar el contexto: 40 KB por archivo y 120 KB en total; los binarios no.
+pub fn attach_mentions(root: &Path, text: &str) -> String {
+    const PER_FILE: usize = 40_000;
+    const TOTAL: usize = 120_000;
+    let files = mentions(root, text);
+    if files.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = format!("{text}\n\nArchivos mencionados (contenido actual):");
+    let mut used = 0;
+    for f in files {
+        let Ok(bytes) = std::fs::read(root.join(&f)) else { continue };
+        if bytes.iter().take(8000).any(|b| *b == 0) {
+            out.push_str(&format!("\n\n--- {f} (binario, no se adjunta) ---"));
+            continue;
+        }
+        let body = String::from_utf8_lossy(&bytes);
+        let room = PER_FILE.min(TOTAL.saturating_sub(used));
+        if room == 0 {
+            out.push_str(&format!("\n\n--- {f} (no se adjunta: límite de contexto; léelo tú) ---"));
+            continue;
+        }
+        let cut: String = body.chars().take(room).collect();
+        used += cut.len();
+        let note = if cut.len() < body.len() { " (recortado; léelo completo si hace falta)" } else { "" };
+        out.push_str(&format!("\n\n--- {f}{note} ---\n```\n{cut}\n```"));
+    }
+    out
+}
+
 /// Si ya hay sesión del CLI, se envía solo el mensaje nuevo. Si no, se
 /// adjunta el tramo reciente para que el modelo no empiece de cero.
 pub fn compose_prompt(prior: &[(String, String)], fresh: &str, has_session: bool) -> String {

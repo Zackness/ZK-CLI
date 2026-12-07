@@ -212,7 +212,7 @@ fn visible_chat_displays_live_text_and_requires_a_numbered_reply() {
     });
     let (events, rx) = mpsc::channel();
     let (tx, wire) = mpsc::channel();
-    app.chat_job = Some(Running {
+    app.chat_jobs.push(Running {
         chat_id: 3,
         text: String::new(),
         status: String::new(),
@@ -358,4 +358,24 @@ fn live_turn() {
         }
         assert!(t0.elapsed() < Duration::from_secs(280), "sin respuesta");
     }
+}
+
+#[test]
+fn mentions_attach_file_contents_with_limits() {
+    let d = std::env::temp_dir().join(format!("zk-mention-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("src/a.rs"), "fn a() {}").unwrap();
+    std::fs::write(d.join("img.bin"), [0u8, 1, 2]).unwrap();
+    std::fs::write(d.join("grande.txt"), "x".repeat(50_000)).unwrap();
+    let text = "Revisa @src/a.rs, @img.bin y @grande.txt; @no/existe y user@mail.com no";
+    assert_eq!(mentions(&d, text), vec!["src/a.rs", "img.bin", "grande.txt"]);
+    let out = attach_mentions(&d, text);
+    assert!(out.starts_with(text));
+    assert!(out.contains("--- src/a.rs ---\n```\nfn a() {}\n```"));
+    assert!(out.contains("img.bin (binario"));
+    assert!(out.contains("grande.txt (recortado"));
+    assert_eq!(attach_mentions(&d, "sin menciones"), "sin menciones");
+    assert!(mentions(&d, "@../fuera").is_empty());
+    let _ = std::fs::remove_dir_all(&d);
 }

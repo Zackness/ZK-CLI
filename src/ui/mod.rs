@@ -467,10 +467,15 @@ fn draw_chat_list(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, activ
         let on = i == pick;
         let style = row_style(on, active, t);
         let marker = if on { "›" } else { " " };
-        lines.push(Line::from(Span::styled(
-            format!(" {marker} {}  · {}", c.title, agent_label(&c.agent)),
-            style,
-        )));
+        let state = match app.job(c.id) {
+            Some(j) if !j.questions.is_empty() => Span::styled("  ? espera tu respuesta", Style::default().fg(t.warn).bg(t.bg)),
+            Some(_) => Span::styled("  ● respondiendo…", Style::default().fg(t.ok).bg(t.bg)),
+            None => Span::raw(""),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {marker} {}  · {}", c.title, agent_label(&c.agent)), style),
+            state,
+        ]));
         hits.push(Some(ZoneKind::OpenChat(c.id)));
     }
     lines.push(Line::from(""));
@@ -521,7 +526,7 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
     let Some(id) = app.open_chat else { return };
     let Some(chat) = app.chats.iter().find(|c| c.id == id) else { return };
     let agent = agent_label(&chat.agent).to_string();
-    let running = app.chat_job.as_ref().is_some_and(|j| j.chat_id == id);
+    let running = app.job(id).is_some();
     let width = body.width.saturating_sub(2).max(8) as usize;
     let mut lines: Vec<Line> = Vec::new();
     if chat.messages.is_empty() && !running {
@@ -550,7 +555,7 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
         push_wrapped(&mut lines, &m.body, t.body(), width);
         lines.push(Line::from(""));
     }
-    let job = app.chat_job.as_ref().filter(|job| job.chat_id == id);
+    let job = app.job(id);
     let awaiting = job.is_some_and(|j| !j.questions.is_empty());
     if let Some(j) = job {
         lines.push(Line::from(Span::styled(format!(" {agent}"), t.title_active())));
@@ -664,7 +669,11 @@ fn draw_picker(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
     let h = (rows as u16 + 4).min(area.height);
     let rect = Rect::new(area.x + (area.width - w) / 2, area.y + 1.min(area.height), w, h);
     frame.render_widget(Clear, rect);
-    let title = if repos { " Cambiar de repo " } else { " Abrir archivo " };
+    let title = match p.kind {
+        crate::finder::PickKind::Repos => " Cambiar de repo ",
+        crate::finder::PickKind::Mention => " Mencionar archivo en el chat ",
+        crate::finder::PickKind::Files => " Abrir archivo ",
+    };
     let block = Block::default()
         .title(Line::from(Span::styled(title, t.title_active())))
         .borders(Borders::ALL)
@@ -1761,6 +1770,8 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         Line::from("  Clic          en la pestaña o en el panel para ir ahí"),
         Line::from("  ↑↓ Enter      elegir en la lista. Puedes abrir varios del mismo."),
         Line::from("  Enter         envía el mensaje. Esc vuelve a la lista."),
+        Line::from("  @             mencionar un archivo: su contenido va con el mensaje"),
+        Line::from("  Varios chats pueden responder a la vez (● en la lista)."),
         Line::from("  Rueda ↑↓      historial · Inicio/Fin primero/último"),
         Line::from("  Ctrl+D        revisar lo que cambió el agente: aceptar o"),
         Line::from("                rechazar por archivo o bloque, o deshacer el turno"),

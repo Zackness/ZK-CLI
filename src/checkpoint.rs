@@ -15,6 +15,9 @@ const EXCLUDES: &str = "node_modules/\ntarget/\n.next/\ndist/\nbuild/\n.venv/\nv
 pub struct Shadow {
     git_dir: PathBuf,
     root: PathBuf,
+    /// Una foto a la vez: varios chats pueden terminar al mismo tiempo y git no
+    /// admite dos `add` simultáneos sobre el mismo índice.
+    lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 /// Archivo cambiado entre dos fotos.
@@ -51,7 +54,7 @@ impl Shadow {
         let git_dir = data_dir
             .join("checkpoints")
             .join(format!("{:016x}.git", fnv(&root.to_string_lossy())));
-        let s = Self { git_dir, root };
+        let s = Self { git_dir, root, lock: Default::default() };
         if !s.git_dir.join("HEAD").exists() {
             std::fs::create_dir_all(&s.git_dir).map_err(|e| e.to_string())?;
             let ok = Command::new("git")
@@ -114,6 +117,7 @@ impl Shadow {
 
     /// Foto del proyecto ahora mismo. Devuelve el id del commit sombra.
     pub fn snapshot(&self, label: &str) -> Result<String, String> {
+        let _turn = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.git(&["add", "--all"])?;
         let tree = self.git(&["write-tree"])?;
         let parent = self.git(&["rev-parse", "--verify", "--quiet", "refs/zk/last"]).ok();
