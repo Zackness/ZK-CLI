@@ -10,6 +10,7 @@ mod knowledge;
 mod persist;
 mod pty;
 mod review;
+mod search;
 mod theme;
 mod tree;
 mod ui;
@@ -272,7 +273,7 @@ fn run(terminal: &mut Term, ws: &mut Workspaces) -> io::Result<()> {
         }
 
         // `|` (no `||`) para consumir las marcas de ambos grupos de PTY.
-        if app.terms.take_dirty() | app.agents.take_dirty() | app.poll_chat() {
+        if app.terms.take_dirty() | app.agents.take_dirty() | app.poll_chat() | app.poll_search() {
             needs_draw = true;
         }
 

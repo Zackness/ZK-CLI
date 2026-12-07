@@ -59,7 +59,22 @@ impl FileTree {
         self.selected = (self.selected as isize + d).clamp(0, last) as usize;
     }
 
+    /// Selecciona `p`, desplegando sus carpetas padre si hace falta (como VS Code).
     pub fn select_path(&mut self, p: &Path) {
+        if !self.entries.iter().any(|e| e.path == p) && p.starts_with(&self.root) {
+            let mut changed = false;
+            let mut dir = p.parent();
+            while let Some(d) = dir {
+                if d == self.root || !d.starts_with(&self.root) {
+                    break;
+                }
+                changed |= self.expanded.insert(d.to_path_buf());
+                dir = d.parent();
+            }
+            if changed || !self.entries.iter().any(|e| e.path == p) {
+                self.refresh();
+            }
+        }
         if let Some(i) = self.entries.iter().position(|e| e.path == p) {
             self.selected = i;
         }

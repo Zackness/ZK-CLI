@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,35 @@ pub enum Dir {
 }
 
 /// Qué hace un clic en esa zona de la pantalla.
+/// Acción del panel Archivos que espera texto o confirmación.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PromptKind {
+    NewFile,
+    NewDir,
+    Rename,
+    Delete,
+}
+
+#[derive(Clone, Debug)]
+pub struct FilePrompt {
+    pub kind: PromptKind,
+    /// Ruta relativa al repo que se escribe (o la que se borra).
+    pub text: String,
+    /// Archivo o carpeta sobre el que actúa (renombrar / borrar).
+    pub target: PathBuf,
+}
+
+impl FilePrompt {
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            PromptKind::NewFile => " NUEVO ARCHIVO ",
+            PromptKind::NewDir => " NUEVA CARPETA ",
+            PromptKind::Rename => " RENOMBRAR ",
+            PromptKind::Delete => " BORRAR ",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoneKind {
     Panel(Panel),
@@ -121,8 +150,18 @@ pub struct App {
     pub find: Option<String>,
     /// Zona del texto del editor en pantalla (x, y, ancho, alto), para el ratón.
     pub editor_text: (u16, u16, u16, u16),
+    /// Pestañas del editor en orden. `None` marca la activa (está en `editor`).
+    pub tabs: Vec<Option<Editor>>,
+    pub tab: usize,
+    /// Ctrl+W pulsado una vez sobre una pestaña con cambios: falta confirmar.
+    close_armed: bool,
     /// Selector abierto: archivos (Ctrl+P) o repos (Alt+O).
     pub picker: Option<crate::finder::Picker>,
+    /// Pregunta abierta en la barra de estado (nuevo archivo, renombrar, borrar).
+    pub prompt: Option<FilePrompt>,
+    /// Búsqueda en el proyecto (Alt+F). Se conserva al cerrarla.
+    pub psearch: Option<crate::search::ProjectSearch>,
+    pub psearch_open: bool,
     /// Archivos abiertos hace poco (relativos), los primeros en Ctrl+P.
     recent_files: Vec<String>,
     /// Repos abiertos en esta ventana (los pone el bucle principal).
@@ -177,6 +216,7 @@ impl App {
             (Some(st), true) => st.state(),
             _ => HashMap::new(),
         };
+        let saved_tabs = saved.get("tabs").cloned();
 
         let mut tree = FileTree::new(root);
         let mut editor = Editor::scratch();
@@ -266,6 +306,12 @@ impl App {
             vim,
             find: None,
             editor_text: (0, 0, 0, 0),
+            prompt: None,
+            psearch: None,
+            psearch_open: false,
+            tabs: vec![None],
+            tab: 0,
+            close_armed: false,
             picker: None,
             recent_files: Vec::new(),
             open_roots: Vec::new(),
@@ -339,8 +385,123 @@ impl App {
             }
         }
 
+        if let Some(list) = saved_tabs {
+            app.restore_tabs(&list);
+        }
         app.pt.seen_sig = (app.editor.revision, app.editor.dirty);
         app
+    }
+
+    // -------------------------------------------------------------- pestañas
+
+    /// Reabre las pestañas de la sesión anterior (con sus borradores).
+    fn restore_tabs(&mut self, list: &str) {
+        let active = self.editor.path.clone();
+        let mut tabs: Vec<Option<Editor>> = Vec::new();
+        let mut placed = false;
+        for p in list.lines().filter(|l| !l.is_empty()).map(PathBuf::from) {
+            if Some(&p) == active.as_ref() {
+                if !placed {
+                    tabs.push(None);
+                    placed = true;
+                }
+                continue;
+            }
+            if !p.is_file() || tabs.iter().flatten().any(|e| e.path.as_ref() == Some(&p)) {
+                continue;
+            }
+            if let Ok(mut e) = Editor::open(&p) {
+                e.set_vim(self.vim);
+                let prev = std::mem::replace(&mut self.editor, e);
+                self.restore_draft();
+                tabs.push(Some(std::mem::replace(&mut self.editor, prev)));
+            }
+        }
+        if !placed {
+            tabs.push(None);
+        }
+        self.tab = tabs.iter().position(Option::is_none).unwrap_or(0);
+        self.tabs = tabs;
+    }
+
+    /// (título corto, con cambios, activa) de cada pestaña, en orden.
+    pub fn tab_titles(&self) -> Vec<(String, bool, bool)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let e = if i == self.tab { &self.editor } else { t.as_ref().unwrap_or(&self.editor) };
+                let name = e
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "[sin nombre]".into());
+                (name, e.dirty, i == self.tab)
+            })
+            .collect()
+    }
+
+    fn after_editor_swap(&mut self) {
+        self.pt.seen_sig = (self.editor.revision, self.editor.dirty);
+        self.pt.saved_sig = self.pt.seen_sig;
+        self.close_armed = false;
+        if let Some(p) = self.editor.path.clone() {
+            self.tree.select_path(&p);
+        }
+    }
+
+    pub fn switch_tab(&mut self, i: usize) {
+        if i == self.tab || i >= self.tabs.len() {
+            return;
+        }
+        self.persist_tick(true);
+        let Some(next) = self.tabs[i].take() else { return };
+        let cur = std::mem::replace(&mut self.editor, next);
+        self.tabs[self.tab] = Some(cur);
+        self.tab = i;
+        self.after_editor_swap();
+    }
+
+    fn cycle_editor_tab(&mut self, delta: isize) {
+        let n = self.tabs.len() as isize;
+        if n > 1 {
+            self.switch_tab((self.tab as isize + delta).rem_euclid(n) as usize);
+        }
+    }
+
+    /// Ctrl+W: cierra la pestaña activa. Con cambios sin guardar pide pulsarlo otra vez.
+    fn close_editor_tab(&mut self) {
+        if self.editor.dirty && !self.close_armed {
+            self.close_armed = true;
+            self.notice = format!("{} tiene cambios sin guardar · Ctrl+W otra vez para cerrar y descartarlos", self.editor.title());
+            return;
+        }
+        self.close_armed = false;
+        if self.editor.dirty {
+            if let Some(st) = &self.store {
+                st.draft_delete(&self.editor.draft_key());
+            }
+        }
+        self.tabs.remove(self.tab);
+        if self.tabs.is_empty() {
+            let mut e = Editor::scratch();
+            e.set_vim(self.vim);
+            self.editor = e;
+            self.tabs.push(None);
+            self.tab = 0;
+        } else {
+            self.tab = self.tab.min(self.tabs.len() - 1);
+            if let Some(e) = self.tabs[self.tab].take() {
+                self.editor = e;
+            }
+        }
+        self.after_editor_swap();
+    }
+
+    /// Hay cambios sin guardar en alguna pestaña.
+    pub fn any_dirty(&self) -> bool {
+        self.editor.dirty || self.tabs.iter().flatten().any(|e| e.dirty)
     }
 
     // ----------------------------------------------------------- persistencia
@@ -385,6 +546,18 @@ impl App {
                     .unwrap_or_default(),
             ),
             ("cy", self.editor.cy.to_string()),
+            (
+                "tabs",
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        let e = if i == self.tab { Some(&self.editor) } else { t.as_ref() };
+                        e.and_then(|e| e.path.as_ref()).map(|p| p.to_string_lossy().into_owned())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
             ("cx", self.editor.cx.to_string()),
             ("agents_active", self.agents.active.to_string()),
             ("terms_active", self.terms.active.to_string()),
@@ -458,6 +631,9 @@ impl App {
         if self.quit_discard {
             // Se eligió salir sin guardar: no se conserva el borrador.
             store.draft_delete(&self.editor.draft_key());
+            for e in self.tabs.iter().flatten().filter(|e| e.dirty) {
+                store.draft_delete(&e.draft_key());
+            }
             self.pt.saved_sig = (self.editor.revision, self.editor.dirty);
         }
         self.persist_tick(true);
@@ -580,6 +756,9 @@ impl App {
 
     /// Cambia de pestaña en el panel PTY activo (o en la terminal si no hay uno).
     fn cycle_tab(&mut self, delta: isize) {
+        if self.active_panel == Panel::Editor {
+            return self.cycle_editor_tab(delta);
+        }
         let target = self.target_pty();
         self.pty_mut(target).cycle(delta);
         self.focus(target);
@@ -914,6 +1093,17 @@ impl App {
                 m.body = body;
             }
         }
+        let vim = self.vim;
+        for e in self.tabs.iter_mut().flatten() {
+            let hit = e.path.as_ref().is_some_and(|p| touched.iter().any(|t| self.tree.root.join(t) == *p));
+            if hit && !e.dirty {
+                if let Some(mut fresh) = e.path.as_ref().and_then(|p| Editor::open(p).ok()) {
+                    fresh.set_vim(vim);
+                    fresh.set_cursor(e.cy, e.cx);
+                    *e = fresh;
+                }
+            }
+        }
         let open = self.editor.path.clone();
         if let Some(open) = open {
             if touched.iter().any(|p| self.tree.root.join(p) == open) {
@@ -1056,7 +1246,7 @@ impl App {
             r.scroll = (r.scroll as isize - delta as isize).max(0) as usize;
             return;
         }
-        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() {
+        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open {
             return;
         }
         let panel = self
@@ -1090,7 +1280,7 @@ impl App {
 
     /// Clic izquierdo: enfoca el panel, cambia de chat o abre el menú de nuevo chat.
     pub fn on_click(&mut self, x: u16, y: u16) {
-        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() {
+        if self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open {
             return;
         }
         if self.editor_click(x, y, false) {
@@ -1105,6 +1295,10 @@ impl App {
         let Some(kind) = kind else { return };
         match kind {
             ZoneKind::Panel(p) => self.focus(p),
+            ZoneKind::Tab { panel: Panel::Editor, index } => {
+                self.focus(Panel::Editor);
+                self.switch_tab(index);
+            }
             ZoneKind::Tab { panel, index } => {
                 if panel == Panel::Agents && !self.show_agent_pty {
                     if let Some(c) = self.chats.get(index) {
@@ -1196,7 +1390,7 @@ impl App {
 
     fn request_quit(&mut self) {
         let alive = self.sessions_alive() + self.others_alive;
-        let dirty = self.editor.dirty;
+        let dirty = self.any_dirty();
         if (dirty || alive > 0) && !self.quit_armed {
             self.quit_armed = true;
             let mut what = Vec::new();
@@ -1253,6 +1447,28 @@ impl App {
 
         if self.picker.is_some() {
             self.picker_key(key);
+            return;
+        }
+
+        if self.prompt.is_some() {
+            self.prompt_key(key);
+            return;
+        }
+
+        if self.psearch_open && !(key.modifiers.contains(KeyModifiers::ALT) && key.code != KeyCode::Char('f')) {
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                return; // Alt+F con la búsqueda ya abierta: nada.
+            }
+            self.psearch_key(key);
+            return;
+        }
+
+        // Ctrl+Shift+F (si la terminal lo distingue de Ctrl+F) = buscar en el proyecto.
+        if ctrl
+            && (key.code == KeyCode::Char('F')
+                || (key.code == KeyCode::Char('f') && key.modifiers.contains(KeyModifiers::SHIFT)))
+        {
+            self.open_project_search();
             return;
         }
 
@@ -1346,6 +1562,17 @@ impl App {
         if ctrl && key.code == KeyCode::Char('p') {
             self.open_file_picker();
             return;
+        }
+        if self.active_panel == Panel::Editor && ctrl {
+            match key.code {
+                KeyCode::Char('w') => return self.close_editor_tab(),
+                KeyCode::PageUp => return self.cycle_editor_tab(-1),
+                KeyCode::PageDown => return self.cycle_editor_tab(1),
+                _ => {}
+            }
+        }
+        if !(ctrl && key.code == KeyCode::Char('w')) {
+            self.close_armed = false;
         }
         if ctrl && key.code == KeyCode::Char('f') && self.active_panel == Panel::Editor {
             self.open_find();
@@ -1571,6 +1798,63 @@ impl App {
         }
     }
 
+    fn open_project_search(&mut self) {
+        let seed = self.editor.selected_text().filter(|t| !t.contains('\n') && !t.is_empty());
+        match (&mut self.psearch, seed) {
+            (Some(ps), Some(seed)) if seed.to_lowercase() != ps.query.to_lowercase() => {
+                ps.query = seed;
+                ps.start(&self.tree.root);
+            }
+            (Some(_), _) => {}
+            (None, seed) => {
+                let mut ps = crate::search::ProjectSearch::new(seed.clone().unwrap_or_default());
+                if seed.is_some() {
+                    ps.start(&self.tree.root);
+                }
+                self.psearch = Some(ps);
+            }
+        }
+        self.psearch_open = true;
+    }
+
+    /// Recoge resultados de la búsqueda en el proyecto. Devuelve si hay que redibujar.
+    pub fn poll_search(&mut self) -> bool {
+        self.psearch.as_mut().is_some_and(|p| p.poll())
+    }
+
+    fn psearch_key(&mut self, key: KeyEvent) {
+        let Some(ps) = self.psearch.as_mut() else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.psearch_open = false,
+            KeyCode::Up => ps.move_sel(-1),
+            KeyCode::Down => ps.move_sel(1),
+            KeyCode::PageUp => ps.move_sel(-10),
+            KeyCode::PageDown => ps.move_sel(10),
+            KeyCode::Backspace => {
+                ps.query.pop();
+            }
+            KeyCode::Char(c) if !ctrl => ps.query.push(c),
+            KeyCode::Enter => {
+                if ps.query != ps.searched || (ps.hits.is_empty() && ps.running.is_none()) {
+                    let root = self.tree.root.clone();
+                    ps.start(&root);
+                    return;
+                }
+                let Some(hit) = ps.hits.get(ps.sel).cloned() else { return };
+                let qlen = ps.searched.chars().count();
+                self.psearch_open = false;
+                let path = self.tree.root.join(&hit.path);
+                self.open_file(path.clone());
+                if self.editor.path.as_ref() == Some(&path) {
+                    let y = hit.line.saturating_sub(1);
+                    self.editor.select((y, hit.col), (y, hit.col + qlen));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn toggle_vim(&mut self) {
         self.vim = !self.vim;
         crate::persist::set_pref("vim", if self.vim { "1" } else { "0" });
@@ -1658,6 +1942,7 @@ impl App {
             KeyCode::Char('z') => self.toggle_zoom(),
             KeyCode::Char('v') => self.toggle_vim(),
             KeyCode::Char('o') => self.open_repo_picker(),
+            KeyCode::Char('f') => self.open_project_search(),
             _ => return false,
         }
         true
@@ -1846,8 +2131,142 @@ impl App {
         s.send_key(key);
     }
 
+    /// Carpeta donde crear: la seleccionada, o la del archivo seleccionado.
+    fn tree_base(&self) -> PathBuf {
+        match self.tree.entries.get(self.tree.selected) {
+            Some(e) if e.is_dir => e.path.clone(),
+            Some(e) => e.path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.tree.root.clone()),
+            None => self.tree.root.clone(),
+        }
+    }
+
+    fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(&self.tree.root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+    }
+
+    fn start_prompt(&mut self, kind: PromptKind) {
+        let base = self.tree_base();
+        let selected = self.tree.entries.get(self.tree.selected).map(|e| e.path.clone());
+        let (text, target) = match kind {
+            PromptKind::NewFile | PromptKind::NewDir => {
+                let r = self.rel(&base);
+                (if r.is_empty() { String::new() } else { format!("{r}/") }, base)
+            }
+            PromptKind::Rename | PromptKind::Delete => {
+                let Some(sel) = selected else { return };
+                (self.rel(&sel), sel)
+            }
+        };
+        self.prompt = Some(FilePrompt { kind, text, target });
+    }
+
+    fn prompt_key(&mut self, key: KeyEvent) {
+        let Some(p) = self.prompt.as_mut() else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.prompt = None,
+            KeyCode::Backspace if p.kind != PromptKind::Delete => {
+                p.text.pop();
+            }
+            KeyCode::Char(c) if !ctrl && p.kind != PromptKind::Delete => p.text.push(c),
+            KeyCode::Enter => {
+                let p = self.prompt.take().unwrap();
+                if let Err(e) = self.run_prompt(&p) {
+                    self.notice = e;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_prompt(&mut self, p: &FilePrompt) -> Result<(), String> {
+        let clean = p.text.trim().trim_start_matches('/');
+        let dest = self.tree.root.join(clean);
+        if p.kind != PromptKind::Delete
+            && (clean.is_empty() || clean.split('/').any(|s| s == "..") || dest == self.tree.root)
+        {
+            return Err("Ruta inválida (escribe una ruta dentro del repo)".into());
+        }
+        match p.kind {
+            PromptKind::NewFile => {
+                if dest.exists() {
+                    return Err(format!("Ya existe: {clean}"));
+                }
+                if let Some(dir) = dest.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&dest, "").map_err(|e| e.to_string())?;
+                self.tree.refresh();
+                self.tree.select_path(&dest);
+                self.open_file(dest);
+                self.notice = format!("Creado {clean}");
+            }
+            PromptKind::NewDir => {
+                std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+                self.tree.refresh();
+                self.tree.select_path(&dest);
+                self.notice = format!("Carpeta {clean} creada");
+            }
+            PromptKind::Rename => {
+                if dest == p.target {
+                    return Ok(());
+                }
+                if dest.exists() {
+                    return Err(format!("Ya existe: {clean}"));
+                }
+                if let Some(dir) = dest.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                }
+                std::fs::rename(&p.target, &dest).map_err(|e| e.to_string())?;
+                // Las pestañas abiertas siguen al archivo (o a lo que había dentro de la carpeta).
+                let fix = |e: &mut Editor| {
+                    if let Some(rest) = e.path.as_ref().and_then(|ep| ep.strip_prefix(&p.target).ok()) {
+                        e.path = Some(if rest.as_os_str().is_empty() { dest.clone() } else { dest.join(rest) });
+                    }
+                };
+                fix(&mut self.editor);
+                self.tabs.iter_mut().flatten().for_each(fix);
+                self.tree.refresh();
+                self.tree.select_path(&dest);
+                self.notice = format!("Renombrado a {clean}");
+            }
+            PromptKind::Delete => {
+                let name = self.rel(&p.target);
+                if p.target.is_dir() {
+                    std::fs::remove_dir_all(&p.target).map_err(|e| e.to_string())?;
+                } else {
+                    std::fs::remove_file(&p.target).map_err(|e| e.to_string())?;
+                }
+                // Cierra las pestañas de lo borrado (sin guardar nada encima).
+                let gone = |e: &Editor| e.path.as_ref().is_some_and(|ep| ep.starts_with(&p.target));
+                let mut i = 0;
+                while i < self.tabs.len() {
+                    if self.tabs[i].as_ref().is_some_and(gone) {
+                        self.tabs.remove(i);
+                        if i < self.tab {
+                            self.tab -= 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if gone(&self.editor) {
+                    self.editor.dirty = false;
+                    self.close_editor_tab();
+                }
+                self.tree.refresh();
+                self.notice = format!("Borrado {name}");
+            }
+        }
+        Ok(())
+    }
+
     fn files_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Char('n') => self.start_prompt(PromptKind::NewFile),
+            KeyCode::Char('N') => self.start_prompt(PromptKind::NewDir),
+            KeyCode::Char('m') => self.start_prompt(PromptKind::Rename),
+            KeyCode::Char('d') | KeyCode::Delete => self.start_prompt(PromptKind::Delete),
             KeyCode::Char('j') | KeyCode::Down => self.tree.move_sel(1),
             KeyCode::Char('k') | KeyCode::Up => self.tree.move_sel(-1),
             KeyCode::Char('g') | KeyCode::Home => self.tree.selected = 0,
@@ -1870,13 +2289,6 @@ impl App {
             self.focus(Panel::Editor);
             return;
         }
-        // Con base de datos, los cambios sin guardar quedan como borrador y vuelven al reabrir.
-        if self.editor.dirty && self.store.is_none() {
-            self.editor.message =
-                "hay cambios sin guardar: guarda (Ctrl+S) antes de abrir otro archivo".into();
-            return;
-        }
-        let left_dirty = self.editor.dirty.then(|| self.editor.title());
         if let Some(rel) = path.strip_prefix(&self.tree.root).ok().map(|r| r.to_string_lossy().replace('\\', "/")) {
             self.recent_files.retain(|r| *r != rel);
             self.recent_files.insert(0, rel);
@@ -1889,17 +2301,30 @@ impl App {
             }
         }
         self.persist_tick(true); // confirma el borrador/estado del archivo actual
+        // ¿Ya está abierto en otra pestaña? Se va a ella.
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.as_ref().is_some_and(|e| e.path.as_ref() == Some(&path)))
+        {
+            self.switch_tab(i);
+            self.focus(Panel::Editor);
+            return;
+        }
         match Editor::open(&path) {
             Ok(mut e) => {
                 e.set_vim(self.vim);
-                self.editor = e;
-                self.restore_draft();
-                self.pt.seen_sig = (self.editor.revision, self.editor.dirty);
-                self.pt.saved_sig = self.pt.seen_sig;
-                self.focus(Panel::Editor);
-                if let Some(name) = left_dirty {
-                    self.notice = format!("{name} quedó con cambios sin guardar (se conservan al volver)");
+                // El buffer de bienvenida sin cambios se reemplaza; lo demás queda en su pestaña.
+                let reuse = self.editor.path.is_none() && !self.editor.dirty;
+                let old = std::mem::replace(&mut self.editor, e);
+                if !reuse {
+                    self.tabs[self.tab] = Some(old);
+                    self.tabs.insert(self.tab + 1, None);
+                    self.tab += 1;
                 }
+                self.restore_draft();
+                self.after_editor_swap();
+                self.focus(Panel::Editor);
             }
             Err(e) => self.editor.message = format!("no se pudo abrir: {e}"),
         }

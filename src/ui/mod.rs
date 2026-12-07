@@ -45,6 +45,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.picker.is_some() {
         draw_picker(frame, frame.area(), app, t);
     }
+    if app.psearch_open {
+        draw_project_search(frame, frame.area(), app, t);
+    }
     if app.show_help {
         draw_help_modal(frame, frame.area(), t);
     }
@@ -604,7 +607,7 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
         Paragraph::new(vec![Line::from(Span::styled(bar, t.muted())), second]).style(t.surface()),
         comp,
     );
-    let modal = app.show_help || app.launcher.is_some() || app.settings.is_some() || app.installer.is_some() || app.review.is_some() || app.picker.is_some();
+    let modal = app.show_help || app.launcher.is_some() || app.settings.is_some() || app.installer.is_some() || app.review.is_some() || app.picker.is_some() || app.psearch_open;
     if active && !app.composer.is_empty() && !modal {
         let col = 3 + shown.chars().count() as u16;
         let x = comp.x.saturating_add(col.min(comp.width.saturating_sub(1)));
@@ -714,6 +717,63 @@ fn draw_picker(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
         let x = inner.x + 3 + p.query.chars().count().min(iw.saturating_sub(4)) as u16;
         frame.set_cursor_position(Position::new(x, inner.y));
     }
+}
+
+/// Búsqueda en el proyecto (Alt+F): resultados `archivo:línea` con la coincidencia resaltada.
+fn draw_project_search(frame: &mut Frame, area: Rect, app: &App, t: &Theme) {
+    let Some(ps) = app.psearch.as_ref() else { return };
+    let w = area.width.saturating_sub(4).min(130).max(30);
+    let h = area.height.saturating_sub(2).max(6);
+    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + 1.min(area.height), w, h);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(Line::from(Span::styled(" Buscar en el proyecto ", t.title_active())))
+        .borders(Borders::ALL)
+        .border_style(t.border_active())
+        .style(t.surface());
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let iw = inner.width as usize;
+    let rows = (inner.height as usize).saturating_sub(2).max(1);
+
+    let mut lines = vec![if ps.query.is_empty() {
+        Line::from(vec![Span::styled(" › ", t.title_active()), Span::styled("texto a buscar en todos los archivos", t.muted())])
+    } else {
+        Line::from(vec![Span::styled(" › ", t.title_active()), Span::styled(ps.query.clone(), t.body())])
+    }];
+    let hl = Style::default().fg(t.bar_bg).bg(t.warn);
+    let qlen = ps.searched.chars().count();
+    let start = ps.sel.saturating_sub(rows - 1);
+    for (i, hit) in ps.hits.iter().enumerate().skip(start).take(rows) {
+        let on = i == ps.sel;
+        let base = if on { t.selected() } else { t.body() };
+        let loc = format!("{}{}:{} ", if on { "›" } else { " " }, tail_chars(&hit.path, iw / 3), hit.line);
+        let room = iw.saturating_sub(loc.chars().count() + 1);
+        // Recorta el texto alrededor de la coincidencia.
+        let chars: Vec<char> = hit.text.chars().collect();
+        let lead = chars.iter().take_while(|c| c.is_whitespace()).count();
+        let from = lead.max(hit.col.saturating_sub(room / 3)).min(hit.col);
+        let a = hit.col.saturating_sub(from);
+        let shown: Vec<char> = chars.iter().skip(from).take(room).copied().collect();
+        let b = (a + qlen).min(shown.len());
+        let a = a.min(b);
+        let s = |r: std::ops::Range<usize>| shown[r].iter().collect::<String>();
+        lines.push(Line::from(vec![
+            Span::styled(loc, if on { base } else { t.muted() }),
+            Span::styled(s(0..a), base),
+            Span::styled(s(a..b), hl),
+            Span::styled(s(b..shown.len()), base),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines).style(t.surface()), Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(1)));
+    let state = if ps.note.is_empty() { "Enter busca".to_string() } else { ps.note.clone() };
+    let keys = if ps.query != ps.searched { "Enter buscar · Esc cerrar" } else { "Enter abrir · ↑↓ RePág AvPág · Esc cerrar (Alt+F la reabre)" };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(format!(" {state}"), t.title_active()), Span::styled(format!(" · {keys}"), t.muted())])).style(t.surface()),
+        Rect::new(inner.x, inner.y + inner.height.saturating_sub(1), inner.width, 1),
+    );
+    let x = inner.x + 3 + ps.query.chars().count().min(iw.saturating_sub(4)) as u16;
+    frame.set_cursor_position(Position::new(x, inner.y));
 }
 
 /// Pantalla de revisión: archivos a la izquierda, diff del archivo a la derecha.
@@ -1091,8 +1151,37 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
     let active = app.active_panel == Panel::Editor;
     let title = title_line('2', &format!("Editor · {}", app.editor.title()), active, t);
     let block = panel_block(title, active, t);
-    let inner = block.inner(area);
+    let mut inner = block.inner(area);
     frame.render_widget(block, area);
+
+    // Pestañas de archivos abiertos (solo si hay más de una).
+    let titles = app.tab_titles();
+    if titles.len() > 1 && inner.height > 2 {
+        let mut x = inner.x;
+        let mut spans = vec![];
+        for (i, (name, dirty, on)) in titles.iter().enumerate() {
+            let label = format!(" {name}{} ", if *dirty { " ●" } else { "" });
+            let w = label.chars().count() as u16;
+            if x + w > inner.x + inner.width {
+                spans.push(Span::styled("…", t.muted()));
+                break;
+            }
+            let style = if *on {
+                Style::default().fg(t.bar_bg).bg(t.accent).add_modifier(Modifier::BOLD)
+            } else {
+                t.muted()
+            };
+            spans.push(Span::styled(label, style));
+            app.add_zone(x, inner.y, w, 1, crate::app::ZoneKind::Tab { panel: Panel::Editor, index: i });
+            x += w;
+            if x < inner.x + inner.width {
+                spans.push(Span::styled("│", t.muted()));
+                x += 1;
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(t.surface()), Rect::new(inner.x, inner.y, inner.width, 1));
+        inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+    }
 
     if inner.width < 10 || inner.height < 1 {
         return;
@@ -1243,6 +1332,8 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         (" TEMA ".to_string(), t.accent)
     } else if app.show_help {
         (" AYUDA ".to_string(), t.accent)
+    } else if let Some(p) = &app.prompt {
+        (p.label().to_string(), t.warn)
     } else if app.find.is_some() {
         (" BUSCAR ".to_string(), t.warn)
     } else if app.leader {
@@ -1299,6 +1390,16 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         hint(&mut spans, "Esc", "cancelar");
     } else if app.show_help {
         hint(&mut spans, "Esc", "cerrar");
+    } else if let Some(p) = &app.prompt {
+        if p.kind == crate::app::PromptKind::Delete {
+            let what = if p.target.is_dir() { "la carpeta y todo su contenido" } else { "el archivo" };
+            spans.push(Span::styled(format!(" ¿Borrar {what} «{}»?", p.text), Style::default().fg(t.warn).bg(t.bar_bg)));
+            hint(&mut spans, "Enter", "borrar");
+        } else {
+            spans.push(Span::styled(format!(" {}▏", p.text), Style::default().fg(t.fg_bright).bg(t.bar_bg)));
+            hint(&mut spans, "Enter", "aceptar");
+        }
+        hint(&mut spans, "Esc", "cancelar");
     } else if let Some(q) = &app.find {
         spans.push(Span::styled(format!(" «{q}»▏"), Style::default().fg(t.fg_bright).bg(t.bar_bg)));
         hint(&mut spans, "Enter/↓", "siguiente");
@@ -1340,6 +1441,9 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             Panel::Files => {
                 hint(&mut spans, "j/k", "mover");
                 hint(&mut spans, "Enter", "abrir");
+                hint(&mut spans, "n/N", "nuevo archivo/carpeta");
+                hint(&mut spans, "m", "renombrar");
+                hint(&mut spans, "d", "borrar");
                 hint(&mut spans, "h/l", "plegar");
                 hint(&mut spans, "q", "salir");
             }
@@ -1408,7 +1512,9 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         h("Lo más rápido"),
         Line::from("  Ctrl+P        abrir archivo por nombre (archivo:42 va a la línea)"),
         Line::from("  Alt+O         cambiar de repo: los demás siguen abiertos y corriendo"),
-        Line::from("  Ctrl+F        buscar en el archivo · Alt+V editor estilo Vim/VS Code"),
+        Line::from("  Ctrl+F        buscar en el archivo · Alt+F buscar en todo el proyecto"),
+        Line::from("  Pestañas      Alt+N/P o Ctrl+RePág/AvPág · Ctrl+W cerrar · clic"),
+        Line::from("  Alt+V         editor estilo Vim / estilo VS Code"),
         Line::from("  Editor        escribe directo · Shift+flechas o arrastrar selecciona"),
         Line::from("                Ctrl+C/X/V copiar/cortar/pegar · Ctrl+Z/Y · Ctrl+A"),
         Line::from(""),
@@ -1444,6 +1550,7 @@ fn draw_help_modal(frame: &mut Frame, area: Rect, t: &Theme) {
         h("Archivos (panel 3)"),
         Line::from("  j/k ↑↓  mover    Enter/l  abrir o desplegar"),
         Line::from("  h       plegar / ir al padre    r  refrescar"),
+        Line::from("  n / N   archivo / carpeta nueva    m  renombrar o mover    d  borrar"),
         Line::from(""),
         h("Editor · modo NORMAL"),
         Line::from("  i a I A o O   entrar a INSERT (escribir)"),
@@ -1615,6 +1722,147 @@ mod tests {
         assert_eq!(app.editor.selected_text().as_deref(), Some("cua"));
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.find.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn editor_tabs_keep_each_file_and_close_with_confirmation() {
+        let base = std::env::temp_dir().join(format!("zk-ui-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("uno.txt"), "uno\n").unwrap();
+        std::fs::write(base.join("dos.txt"), "dos\n").unwrap();
+        let mut app = App::new(base.clone(), None, None, false);
+        let open = |app: &mut App, q: &str| {
+            app.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+            for c in q.chars() {
+                app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        };
+        open(&mut app, "uno");
+        app.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        open(&mut app, "dos");
+        assert_eq!(app.tabs.len(), 2, "la bienvenida se reemplaza; dos pestañas");
+        assert_eq!(app.editor.lines[0], "dos");
+
+        let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = screen_text(&t);
+        assert!(screen.contains("uno.txt ●") && screen.contains("dos.txt"), "{screen}");
+
+        // Ctrl+AvPág / Alt+N alternan; la edición sin guardar sigue ahí.
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL));
+        assert_eq!(app.editor.lines[0], "1uno");
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT));
+        assert_eq!(app.editor.lines[0], "dos");
+
+        // Clic en la pestaña «uno.txt».
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let zone = *app
+            .zones
+            .iter()
+            .find(|z| matches!(z.kind, crate::app::ZoneKind::Tab { panel: Panel::Editor, index: 0 }))
+            .expect("pestaña clicable");
+        app.on_click(zone.x + 1, zone.y);
+        assert_eq!(app.editor.lines[0], "1uno");
+
+        // Ctrl+W con cambios pide confirmar; la segunda vez cierra.
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.tabs.len(), 2);
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.editor.lines[0], "dos");
+        assert_eq!(std::fs::read_to_string(base.join("uno.txt")).unwrap(), "uno\n");
+        // Abrir de nuevo un archivo ya abierto no duplica la pestaña.
+        open(&mut app, "dos");
+        assert_eq!(app.tabs.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn alt_f_searches_the_project_and_opens_the_hit_selected() {
+        let base = std::env::temp_dir().join(format!("zk-ui-psearch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("src/a.rs"), "uno\n    let total = calcular_total();\n").unwrap();
+        std::fs::write(base.join("notas.md"), "nada aquí\n").unwrap();
+        let mut app = App::new(base.clone(), None, None, false);
+        app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert!(app.psearch_open);
+        for c in "Calcular".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let t0 = std::time::Instant::now();
+        while !app.poll_search() {
+            assert!(t0.elapsed().as_secs() < 10, "la búsqueda no terminó");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let screen = screen_text(&t);
+        assert!(screen.contains("src/a.rs:2") && screen.contains("1 resultados"), "{screen}");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.psearch_open);
+        assert_eq!(app.editor.path.as_deref(), Some(base.join("src/a.rs").as_path()));
+        assert_eq!(app.editor.selected_text().as_deref(), Some("calcular"));
+        // Alt+F de nuevo muestra la misma búsqueda con sus resultados.
+        app.on_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert_eq!(app.psearch.as_ref().unwrap().hits.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn files_panel_creates_renames_and_deletes_with_open_tabs_following() {
+        let base = std::env::temp_dir().join(format!("zk-ui-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::write(base.join("src/viejo.rs"), "x\n").unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let mut app = App::new(base.clone(), None, None, false);
+        let k = |app: &mut App, code: KeyCode| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let typ = |app: &mut App, s: &str| s.chars().for_each(|c| app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
+
+        // Nuevo archivo dentro de la carpeta seleccionada (src/): se crea y se abre.
+        app.focus(Panel::Files);
+        app.tree.select_path(&base.join("src"));
+        k(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.prompt.as_ref().unwrap().text, "src/");
+        typ(&mut app, "nuevo.rs");
+        k(&mut app, KeyCode::Enter);
+        assert!(base.join("src/nuevo.rs").is_file());
+        assert_eq!(app.editor.path.as_deref(), Some(base.join("src/nuevo.rs").as_path()));
+
+        // Renombrar (mover) un archivo abierto: la pestaña sigue al archivo.
+        app.focus(Panel::Files);
+        app.tree.select_path(&base.join("src/nuevo.rs"));
+        k(&mut app, KeyCode::Char('m'));
+        for _ in 0.."nuevo.rs".len() {
+            k(&mut app, KeyCode::Backspace);
+        }
+        typ(&mut app, "lib/otro.rs");
+        k(&mut app, KeyCode::Enter);
+        assert!(base.join("src/lib/otro.rs").is_file() && !base.join("src/nuevo.rs").exists());
+        assert_eq!(app.editor.path.as_deref(), Some(base.join("src/lib/otro.rs").as_path()));
+
+        // Borrar pide confirmar con Enter; Esc cancela.
+        app.focus(Panel::Files);
+        app.tree.select_path(&base.join("src/viejo.rs"));
+        k(&mut app, KeyCode::Char('d'));
+        k(&mut app, KeyCode::Esc);
+        assert!(base.join("src/viejo.rs").exists());
+        k(&mut app, KeyCode::Char('d'));
+        let mut t = Terminal::new(TestBackend::new(140, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen_text(&t).contains("¿Borrar el archivo «src/viejo.rs»?"));
+        k(&mut app, KeyCode::Enter);
+        assert!(!base.join("src/viejo.rs").exists());
+        // Rutas que salen del repo no se aceptan.
+        k(&mut app, KeyCode::Char('n'));
+        typ(&mut app, "../fuera.txt");
+        k(&mut app, KeyCode::Enter);
+        assert!(!base.parent().unwrap().join("fuera.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
