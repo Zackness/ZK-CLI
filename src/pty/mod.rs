@@ -23,6 +23,8 @@ const SNAPSHOT_EVERY: Duration = Duration::from_secs(2);
 
 pub struct PtySession {
     pub title: String,
+    pub installer: Option<usize>,
+    pub exit_code: Option<u32>,
     /// Id persistente de la sesión (0 = sin persistencia).
     pub id: i64,
     store: Option<Store>,
@@ -54,7 +56,13 @@ fn other<E: std::fmt::Display>(e: E) -> io::Error {
 impl PtySession {
     /// Sesión sin persistencia (pruebas).
     #[cfg(test)]
-    pub fn spawn(title: String, cwd: &Path, rows: u16, cols: u16, program: Option<&str>) -> io::Result<Self> {
+    pub fn spawn(
+        title: String,
+        cwd: &Path,
+        rows: u16,
+        cols: u16,
+        program: Option<&str>,
+    ) -> io::Result<Self> {
         Self::spawn_with(title, cwd, rows, cols, program, 0, None)
     }
 
@@ -65,6 +73,22 @@ impl PtySession {
         rows: u16,
         cols: u16,
         program: Option<&str>,
+        id: i64,
+        store: Option<Store>,
+    ) -> io::Result<Self> {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+        let mut cmd = CommandBuilder::new(program.unwrap_or(&shell));
+        if let Some(path) = crate::agents::tool_path() {
+            cmd.env("PATH", path);
+        }
+        Self::spawn_command(title, cwd, (rows, cols), cmd, id, store)
+    }
+
+    fn spawn_command(
+        title: String,
+        cwd: &Path,
+        (rows, cols): (u16, u16),
+        mut cmd: CommandBuilder,
         id: i64,
         store: Option<Store>,
     ) -> io::Result<Self> {
@@ -80,8 +104,6 @@ impl PtySession {
             })
             .map_err(other)?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
-        let mut cmd = CommandBuilder::new(program.unwrap_or(&shell));
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -106,6 +128,7 @@ impl PtySession {
                 let mut buf = [0u8; 16 * 1024];
                 loop {
                     match reader.read(&mut buf) {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if let Ok(mut p) = parser.lock() {
@@ -123,6 +146,8 @@ impl PtySession {
 
         Ok(Self {
             title,
+            installer: None,
+            exit_code: None,
             id,
             store,
             parser,
@@ -219,7 +244,11 @@ impl PtySession {
         if self.echo_disabled() {
             return; // contraseña u otro dato secreto
         }
-        let text = if tainted { self.cursor_row_text() } else { typed };
+        let text = if tainted {
+            self.cursor_row_text()
+        } else {
+            typed
+        };
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -267,7 +296,11 @@ impl PtySession {
 
     /// Deja el borrador en la línea del shell, sin pulsar Enter.
     pub fn preload_composer(&mut self, text: &str) {
-        let safe: String = text.chars().filter(|c| *c != '\n' && *c != '\r').take(4000).collect();
+        let safe: String = text
+            .chars()
+            .filter(|c| *c != '\n' && *c != '\r')
+            .take(4000)
+            .collect();
         let safe = safe.trim().to_string();
         if safe.is_empty() {
             return;
@@ -293,11 +326,22 @@ impl PtySession {
         while start < hist {
             guard.set_scrollback(hist - start);
             let take = rows.min(hist - start);
-            lines.extend(guard.screen().rows(0, cols).take(take).map(|l| l.trim_end().to_string()));
+            lines.extend(
+                guard
+                    .screen()
+                    .rows(0, cols)
+                    .take(take)
+                    .map(|l| l.trim_end().to_string()),
+            );
             start += rows;
         }
         guard.set_scrollback(0);
-        lines.extend(guard.screen().rows(0, cols).map(|l| l.trim_end().to_string()));
+        lines.extend(
+            guard
+                .screen()
+                .rows(0, cols)
+                .map(|l| l.trim_end().to_string()),
+        );
         guard.set_scrollback(self.scroll);
 
         while lines.last().is_some_and(|l| l.is_empty()) {
@@ -379,7 +423,8 @@ impl PtySession {
             .unwrap_or(false);
         self.scroll = 0;
         if self.store.is_some() && !self.echo_disabled() {
-            self.input_buf.push_str(&text.replace("\r\n", "\n").replace('\n', " ⏎ "));
+            self.input_buf
+                .push_str(&text.replace("\r\n", "\n").replace('\n', " ⏎ "));
         }
         if bracketed {
             let mut data = Vec::with_capacity(text.len() + 16);
@@ -408,7 +453,10 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        if self.exit_code.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.try_wait();
+        }
     }
 }
 
@@ -441,25 +489,93 @@ impl Terminals {
         }
     }
 
+    /// El PTY pertenece al instalador. Así su código de salida corresponde al
+    /// comando real y ninguna entrada se pierde mientras arranca el shell.
+    pub fn install(
+        &mut self,
+        cwd: &Path,
+        index: usize,
+        preset: &crate::agents::Preset,
+    ) -> io::Result<()> {
+        let mut cmd = CommandBuilder::new("/bin/bash");
+        if let Some(path) = crate::agents::tool_path() {
+            cmd.env("PATH", path);
+        }
+        cmd.args(["-o", "pipefail", "-c", &preset.install_script()]);
+        let title = format!("Instalar {}", preset.name);
+        let mut session = PtySession::spawn_command(title, cwd, self.size, cmd, 0, None)?;
+        session.installer = Some(index);
+        self.sessions.push(session);
+        self.active = self.sessions.len() - 1;
+        Ok(())
+    }
+
     /// Abre una pestaña con tu shell. Si hay `initial`, lo escribe como primer comando
     /// (así heredas el PATH de tu shell, p. ej. nvm, y al salir del programa vuelves al shell).
-    pub fn spawn(&mut self, cwd: &Path, name: Option<&str>, initial: Option<&str>) -> io::Result<()> {
+    pub fn spawn(
+        &mut self,
+        cwd: &Path,
+        name: Option<&str>,
+        initial: Option<&str>,
+    ) -> io::Result<()> {
         self.counter += 1;
-        let name = name.map(|p| p.to_string()).unwrap_or_else(default_shell_name);
+        let name = name
+            .map(|p| p.to_string())
+            .unwrap_or_else(default_shell_name);
         let title = format!("{name} {}", self.counter);
-        let id = if self.store.is_some() { new_session_id() } else { 0 };
+        let id = if self.store.is_some() {
+            new_session_id()
+        } else {
+            0
+        };
         let (rows, cols) = self.size;
-        let mut s = PtySession::spawn_with(title.clone(), cwd, rows, cols, None, id, self.store.clone())?;
+        let mut s =
+            PtySession::spawn_with(title.clone(), cwd, rows, cols, None, id, self.store.clone())?;
         if let Some(cmd) = initial {
             s.write_bytes(format!("{cmd}\r").as_bytes());
         }
         if let Some(store) = &self.store {
-            store.session_open(id, self.kind, &title, &cwd.to_string_lossy(), initial.unwrap_or(""), self.sessions.len());
+            store.session_open(
+                id,
+                self.kind,
+                &title,
+                &cwd.to_string_lossy(),
+                initial.unwrap_or(""),
+                self.sessions.len(),
+            );
             if let Some(cmd) = initial {
                 store.input(id, cmd);
             }
         }
         self.sessions.push(s);
+        self.active = self.sessions.len() - 1;
+        Ok(())
+    }
+
+    /// Lanza un comando argv literal en una pestaña de terminal no restaurable.
+    pub fn spawn_argv(
+        &mut self,
+        title: &str,
+        cwd: &Path,
+        argv: &[String],
+        env: &[(String, String)],
+    ) -> io::Result<()> {
+        let Some(program) = argv.first().filter(|s| !s.is_empty()) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "comando vacío"));
+        };
+        self.counter += 1;
+        let title = format!("{title} {}", self.counter);
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(argv.iter().skip(1));
+        if let Some(path) = crate::agents::tool_path() {
+            cmd.env("PATH", path);
+        }
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        let (rows, cols) = self.size;
+        let session = PtySession::spawn_command(title, cwd, (rows, cols), cmd, 0, None)?;
+        self.sessions.push(session);
         self.active = self.sessions.len() - 1;
         Ok(())
     }
@@ -474,11 +590,22 @@ impl Terminals {
             std::env::current_dir()?
         };
         let (rows, cols) = self.size;
-        let mut s = PtySession::spawn_with(stored.title.clone(), &cwd, rows, cols, None, stored.id, self.store.clone())?;
+        let mut s = PtySession::spawn_with(
+            stored.title.clone(),
+            &cwd,
+            rows,
+            cols,
+            None,
+            stored.id,
+            self.store.clone(),
+        )?;
         if let Some(text) = &stored.snapshot {
             s.preload_text(text);
         }
-        let draft = self.store.as_ref().and_then(|st| st.load_composer(stored.id));
+        let draft = self
+            .store
+            .as_ref()
+            .and_then(|st| st.load_composer(stored.id));
         let had_draft = if let Some(text) = draft {
             s.preload_composer(&text);
             true
@@ -490,7 +617,14 @@ impl Terminals {
             false
         };
         if let Some(store) = &self.store {
-            store.session_open(stored.id, self.kind, &stored.title, &cwd.to_string_lossy(), &stored.command, self.sessions.len());
+            store.session_open(
+                stored.id,
+                self.kind,
+                &stored.title,
+                &cwd.to_string_lossy(),
+                &stored.command,
+                self.sessions.len(),
+            );
         }
         self.sessions.push(s);
         self.active = self.sessions.len() - 1;
@@ -512,7 +646,7 @@ impl Terminals {
         if self.active < self.sessions.len() {
             let mut closed = self.sessions.remove(self.active);
             closed.persist(true); // última pantalla, por si se consulta después
-            if let Some(store) = &self.store {
+            if let Some(store) = &closed.store {
                 store.session_close(closed.id);
             }
             self.active = self.active.min(self.sessions.len().saturating_sub(1));
@@ -531,10 +665,18 @@ impl Terminals {
     }
 
     /// true si alguna sesión produjo salida nueva desde la última consulta.
-    pub fn take_dirty(&self) -> bool {
+    pub fn take_dirty(&mut self) -> bool {
         let mut any = false;
-        for s in &self.sessions {
+        for s in &mut self.sessions {
             any |= s.take_dirty();
+            if s.exited() && s.exit_code.is_none() {
+                match s.child.try_wait() {
+                    Ok(None) => continue,
+                    Ok(Some(status)) => s.exit_code = Some(status.exit_code()),
+                    Err(_) => s.exit_code = Some(1),
+                }
+                any = true;
+            }
         }
         any
     }
@@ -597,7 +739,12 @@ pub fn encode_key(key: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
         KeyCode::Tab => Some(with_alt(vec![b'\t'])),
         KeyCode::BackTab => Some(b"\x1b[Z".to_vec()),
         KeyCode::Esc => Some(vec![0x1b]),
-        KeyCode::Up | KeyCode::Down | KeyCode::Right | KeyCode::Left | KeyCode::Home | KeyCode::End => {
+        KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Right
+        | KeyCode::Left
+        | KeyCode::Home
+        | KeyCode::End => {
             let l = match key.code {
                 KeyCode::Up => 'A',
                 KeyCode::Down => 'B',
@@ -680,21 +827,83 @@ mod tests {
 
     #[test]
     fn encodes_common_keys() {
-        assert_eq!(encode_key(ev(KeyCode::Char('c'), KeyModifiers::CONTROL), false), Some(vec![3]));
-        assert_eq!(encode_key(ev(KeyCode::Enter, KeyModifiers::NONE), false), Some(vec![b'\r']));
-        assert_eq!(encode_key(ev(KeyCode::Up, KeyModifiers::NONE), false), Some(b"\x1b[A".to_vec()));
-        assert_eq!(encode_key(ev(KeyCode::Up, KeyModifiers::NONE), true), Some(b"\x1bOA".to_vec()));
+        assert_eq!(
+            encode_key(ev(KeyCode::Char('c'), KeyModifiers::CONTROL), false),
+            Some(vec![3])
+        );
+        assert_eq!(
+            encode_key(ev(KeyCode::Enter, KeyModifiers::NONE), false),
+            Some(vec![b'\r'])
+        );
+        assert_eq!(
+            encode_key(ev(KeyCode::Up, KeyModifiers::NONE), false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            encode_key(ev(KeyCode::Up, KeyModifiers::NONE), true),
+            Some(b"\x1bOA".to_vec())
+        );
         assert_eq!(
             encode_key(ev(KeyCode::Left, KeyModifiers::CONTROL), false),
             Some(b"\x1b[1;5D".to_vec())
         );
-        assert_eq!(encode_key(ev(KeyCode::Char('ñ'), KeyModifiers::NONE), false), Some("ñ".as_bytes().to_vec()));
-        assert_eq!(encode_key(ev(KeyCode::Char('b'), KeyModifiers::ALT), false), Some(vec![0x1b, b'b']));
+        assert_eq!(
+            encode_key(ev(KeyCode::Char('ñ'), KeyModifiers::NONE), false),
+            Some("ñ".as_bytes().to_vec())
+        );
+        assert_eq!(
+            encode_key(ev(KeyCode::Char('b'), KeyModifiers::ALT), false),
+            Some(vec![0x1b, b'b'])
+        );
+    }
+
+    #[test]
+    fn installer_streams_before_exit_and_checks_the_result() {
+        for (command, install, expected) in [
+            ("bash", "printf progreso >&2; read -r line", 0),
+            ("bash", "printf progreso >&2; read -r line; exit 17", 17),
+            (
+                "zk-missing-test-agent",
+                "printf progreso >&2; read -r line",
+                127,
+            ),
+        ] {
+            let preset = crate::agents::Preset {
+                name: "Test",
+                command,
+                install,
+                desc: "",
+                install_note: "",
+            };
+            let mut terms = Terminals::new("agent", None);
+            terms.install(Path::new("/tmp"), 2, &preset).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < deadline, "no llegó el progreso");
+                if terms.take_dirty() {
+                    let session = terms.active_mut().unwrap();
+                    let output = session.with_screen(|s| s.contents());
+                    if output.lines().any(|line| line == "progreso") {
+                        assert!(!session.exited());
+                        session.write_bytes(b"\r");
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            while terms.sessions[0].exit_code.is_none() {
+                assert!(Instant::now() < deadline, "no terminó el instalador");
+                terms.take_dirty();
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(terms.sessions[0].exit_code, Some(expected));
+        }
     }
 
     #[test]
     fn runs_a_real_command_in_a_pty() {
-        let mut s = PtySession::spawn("t".into(), Path::new("/tmp"), 10, 60, Some("/bin/sh")).unwrap();
+        let mut s =
+            PtySession::spawn("t".into(), Path::new("/tmp"), 10, 60, Some("/bin/sh")).unwrap();
         s.write_bytes(b"echo ZK_$((20+22))_OK\r");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -716,7 +925,8 @@ mod tests {
 
     #[test]
     fn resize_updates_child_winsize() {
-        let mut s = PtySession::spawn("t".into(), Path::new("/tmp"), 10, 60, Some("/bin/sh")).unwrap();
+        let mut s =
+            PtySession::spawn("t".into(), Path::new("/tmp"), 10, 60, Some("/bin/sh")).unwrap();
         s.resize(20, 100);
         s.write_bytes(b"stty size\r");
         let deadline = Instant::now() + Duration::from_secs(5);

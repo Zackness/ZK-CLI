@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -64,6 +64,7 @@ pub enum Dir {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
     OpenFile,
+    Preview,
     SearchProject,
     SwitchRepo,
     Git,
@@ -79,6 +80,9 @@ pub enum Cmd {
     Rules,
     SyncRules,
     Index,
+    Plugins,
+    Mcp,
+    LocalModel,
     Help,
     Quit,
 }
@@ -86,21 +90,45 @@ pub enum Cmd {
 /// (nombre, atajo, acción) de cada comando de la paleta.
 pub const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Abrir archivo", "Ctrl+P", Cmd::OpenFile),
+    ("Abrir navegador web", "Alt+V", Cmd::Preview),
     ("Buscar en todo el proyecto", "Alt+F", Cmd::SearchProject),
     ("Cambiar de repo", "Alt+O", Cmd::SwitchRepo),
     ("Git: ver cambios, preparar y commit", "Alt+G", Cmd::Git),
     ("Mismo encargo a varios agentes", "Alt+A", Cmd::Parallel),
-    ("Nuevo chat con un agente", "F7", Cmd::NewChat),
-    ("Revisar cambios del agente (chat abierto)", "Ctrl+D", Cmd::Review),
+    ("Nuevo agente (elegir agente)", "F7", Cmd::NewChat),
+    (
+        "Revisar cambios del agente (chat abierto)",
+        "Ctrl+D",
+        Cmd::Review,
+    ),
     ("Ir a la definición", "F12", Cmd::Definition),
     ("Siguiente error del archivo", "Alt+E", Cmd::NextError),
     ("Guardar archivo", "Ctrl+S", Cmd::Save),
-    ("Cerrar pestaña", "Ctrl+W", Cmd::CloseTab),
+    (
+        "Cerrar pestaña / eliminar conversación",
+        "Ctrl+W",
+        Cmd::CloseTab,
+    ),
     ("Cambiar tema", "F6", Cmd::Theme),
     ("Nueva terminal", "Ctrl+B t", Cmd::NewTerminal),
-    ("Reglas del proyecto para los agentes (ZK.md)", "", Cmd::Rules),
-    ("Generar AGENTS.md, CLAUDE.md y GEMINI.md desde ZK.md", "", Cmd::SyncRules),
-    ("Actualizar el mapa del proyecto (.zk/INDEX.md)", "", Cmd::Index),
+    (
+        "Reglas del proyecto para los agentes (ZK.md)",
+        "",
+        Cmd::Rules,
+    ),
+    (
+        "Generar AGENTS.md, CLAUDE.md y GEMINI.md desde ZK.md",
+        "",
+        Cmd::SyncRules,
+    ),
+    (
+        "Actualizar el mapa del proyecto (.zk/INDEX.md)",
+        "",
+        Cmd::Index,
+    ),
+    ("Plugins de Herdr", "", Cmd::Plugins),
+    ("Configurar servidores MCP de este repo", "", Cmd::Mcp),
+    ("Configurar modelo de IA local", "", Cmd::LocalModel),
     ("Ayuda: todos los atajos", "F1", Cmd::Help),
     ("Salir", "Ctrl+Q", Cmd::Quit),
 ];
@@ -125,6 +153,13 @@ pub struct ParallelUi {
     pub note: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct AgentChoice {
+    pub id: usize,
+    pub name: String,
+    pub description: String,
+}
+
 /// Lista de autocompletado sobre el editor.
 pub struct CompletionUi {
     pub items: Vec<crate::lsp::Completion>,
@@ -143,6 +178,7 @@ pub enum PromptKind {
     NewDir,
     Rename,
     Delete,
+    Preview,
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +190,16 @@ pub struct FilePrompt {
     pub target: PathBuf,
 }
 
+pub struct McpConfirm {
+    root: PathBuf,
+    config: crate::mcp::Config,
+    pub message: String,
+    pub scroll: usize,
+    chat_id: i64,
+    text: String,
+    record: bool,
+}
+
 impl FilePrompt {
     pub fn label(&self) -> &'static str {
         match self.kind {
@@ -161,6 +207,7 @@ impl FilePrompt {
             PromptKind::NewDir => " NUEVA CARPETA ",
             PromptKind::Rename => " RENOMBRAR ",
             PromptKind::Delete => " BORRAR ",
+            PromptKind::Preview => " NAVEGADOR ",
         }
     }
 }
@@ -168,11 +215,15 @@ impl FilePrompt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoneKind {
     Panel(Panel),
-    Tab { panel: Panel, index: usize },
+    Tab {
+        panel: Panel,
+        index: usize,
+    },
     NewAgent,
     NewTerm,
     OpenChat(i64),
-    PickPreset(usize),
+    ChatTab,
+    SwitchRepo(usize),
     /// «Mismo encargo a varios agentes» en la lista de chats.
     Parallel,
 }
@@ -202,12 +253,21 @@ pub struct App {
     pub zoom: bool,
     /// Selector de agente abierto (índice seleccionado).
     pub launcher: Option<usize>,
+    /// Texto de búsqueda del selector de agentes.
+    pub agent_query: String,
     /// Fila marcada en el listado de chats.
     pub agent_pick: usize,
     /// Conversaciones propias. La interfaz es de zk; el CLI corre por debajo.
     pub chats: Vec<StoredChat>,
     /// Chat abierto. None = listado.
     pub open_chat: Option<i64>,
+    /// La conversación se muestra en el espacio central, como una pestaña virtual del editor.
+    pub chat_tab_active: bool,
+    /// MCP de un repo no confiable se aprueban explícitamente antes de entregarlos al agente.
+    pub mcp_confirm: Option<McpConfirm>,
+    /// Conversación cuya eliminación espera confirmación explícita.
+    pub chat_delete_confirm: Option<i64>,
+    mcp_approved: HashMap<PathBuf, crate::mcp::Config>,
     /// Texto que se está escribiendo y todavía no se envió.
     pub composer: String,
     /// Líneas del historial ocultas por debajo (0 = seguir el final).
@@ -277,6 +337,9 @@ pub struct App {
     pub zones: Vec<Zone>,
     /// Configuración de tema abierta (índice en `THEMES`). No se guarda hasta confirmar.
     pub settings: Option<usize>,
+    /// Administrador de plugins de Herdr.
+    pub plugin_ui: Option<crate::plugins::PluginUi>,
+    plugin_rx: Option<Receiver<Result<String, String>>>,
     /// Agente elegido que no está instalado (índice en `PRESETS`).
     pub installer: Option<usize>,
     /// Aviso del índice del proyecto, cuando el hilo de fondo termina.
@@ -339,7 +402,12 @@ impl App {
                     editor = e;
                     tree.select_path(p);
                     if saved.get("file").map(String::as_str) == Some(&*p.to_string_lossy()) {
-                        let num = |k: &str| saved.get(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                        let num = |k: &str| {
+                            saved
+                                .get(k)
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(0)
+                        };
                         editor.set_cursor(num("cy"), num("cx"));
                     }
                 }
@@ -389,9 +457,14 @@ impl App {
             shown,
             zoom,
             launcher: None,
+            agent_query: String::new(),
             agent_pick: 0,
             chats: Vec::new(),
             open_chat: None,
+            chat_tab_active: false,
+            mcp_confirm: None,
+            chat_delete_confirm: None,
+            mcp_approved: HashMap::new(),
             composer: String::new(),
             chat_scroll: 0,
             chat_lines: 0,
@@ -429,6 +502,8 @@ impl App {
             draft_saved: String::new(),
             zones: Vec::new(),
             settings: None,
+            plugin_ui: None,
+            plugin_rx: None,
             installer: None,
             kb_rx: None,
             theme,
@@ -458,6 +533,7 @@ impl App {
                         app.composer = c.draft.clone();
                         app.draft_saved = c.draft.clone();
                         app.open_chat = Some(id);
+                        app.chat_tab_active = true;
                     }
                 }
                 let mut restored = 0;
@@ -538,7 +614,11 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                let e = if i == self.tab { &self.editor } else { t.as_ref().unwrap_or(&self.editor) };
+                let e = if i == self.tab {
+                    &self.editor
+                } else {
+                    t.as_ref().unwrap_or(&self.editor)
+                };
                 let name = e
                     .path
                     .as_ref()
@@ -560,26 +640,51 @@ impl App {
     }
 
     pub fn switch_tab(&mut self, i: usize) {
-        if i == self.tab || i >= self.tabs.len() {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if i == self.tab {
+            self.chat_tab_active = false;
             return;
         }
         self.persist_tick(true);
-        let Some(next) = self.tabs[i].take() else { return };
+        let Some(next) = self.tabs[i].take() else {
+            return;
+        };
         let cur = std::mem::replace(&mut self.editor, next);
         self.tabs[self.tab] = Some(cur);
         self.tab = i;
+        self.chat_tab_active = false;
         self.after_editor_swap();
     }
 
     fn cycle_editor_tab(&mut self, delta: isize) {
-        let n = self.tabs.len() as isize;
-        if n > 1 {
-            self.switch_tab((self.tab as isize + delta).rem_euclid(n) as usize);
+        let has_chat = self.open_chat.is_some();
+        let count = self.tabs.len() + usize::from(has_chat);
+        if count <= 1 {
+            return;
+        }
+        let current = if has_chat && self.chat_tab_active {
+            0
+        } else {
+            self.tab + usize::from(has_chat)
+        };
+        let next = (current as isize + delta).rem_euclid(count as isize) as usize;
+        if has_chat && next == 0 {
+            self.chat_tab_active = true;
+        } else {
+            self.switch_tab(next - usize::from(has_chat));
         }
     }
 
-    /// Ctrl+W: cierra la pestaña activa. Con cambios sin guardar pide pulsarlo otra vez.
+    /// Ctrl+W cierra la pestaña, o pide confirmación antes de eliminar el chat activo.
     fn close_editor_tab(&mut self) {
+        if self.chat_tab_active {
+            if let Some(id) = self.open_chat {
+                self.request_delete_chat(id);
+            }
+            return;
+        }
         if self.editor.dirty && !self.close_armed {
             self.close_armed = true;
             self.notice = format!("{} tiene cambios sin guardar.\n\nCtrl+W otra vez para cerrarlo y descartarlos.\nCtrl+S para guardarlos primero.", self.editor.title());
@@ -615,7 +720,9 @@ impl App {
 
     /// Si hay un borrador guardado del archivo abierto (p. ej. tras un corte de luz), lo recupera.
     fn restore_draft(&mut self) {
-        let Some(store) = self.store.clone() else { return };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
         let key = self.editor.draft_key();
         let Some((content, updated)) = store.load_draft(&key) else {
             return;
@@ -635,11 +742,16 @@ impl App {
             return;
         }
         self.editor.restore_draft(&content);
-        self.editor.message = "borrador recuperado — Ctrl+S guarda, u vuelve a la versión del disco".into();
+        self.editor.message =
+            "borrador recuperado — Ctrl+S guarda, u vuelve a la versión del disco".into();
     }
 
     fn ui_state(&self) -> Vec<(&'static str, String)> {
-        let shown: String = self.shown.iter().map(|b| if *b { '1' } else { '0' }).collect();
+        let shown: String = self
+            .shown
+            .iter()
+            .map(|b| if *b { '1' } else { '0' })
+            .collect();
         vec![
             ("shown", shown),
             ("zoom", if self.zoom { "1" } else { "0" }.into()),
@@ -659,8 +771,13 @@ impl App {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, t)| {
-                        let e = if i == self.tab { Some(&self.editor) } else { t.as_ref() };
-                        e.and_then(|e| e.path.as_ref()).map(|p| p.to_string_lossy().into_owned())
+                        let e = if i == self.tab {
+                            Some(&self.editor)
+                        } else {
+                            t.as_ref()
+                        };
+                        e.and_then(|e| e.path.as_ref())
+                            .map(|p| p.to_string_lossy().into_owned())
                     })
                     .collect::<Vec<_>>()
                     .join("\n"),
@@ -678,7 +795,9 @@ impl App {
 
     /// Autoguardado. Se llama en cada vuelta del bucle; con `force` ignora los retardos.
     pub fn persist_tick(&mut self, force: bool) {
-        let Some(store) = self.store.clone() else { return };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
         let now = Instant::now();
 
         // Borrador del editor: tras 700 ms sin teclear.
@@ -687,7 +806,9 @@ impl App {
             self.pt.seen_sig = sig;
             self.pt.last_change = now;
         }
-        if sig != self.pt.saved_sig && (force || now.duration_since(self.pt.last_change) >= DRAFT_IDLE) {
+        if sig != self.pt.saved_sig
+            && (force || now.duration_since(self.pt.last_change) >= DRAFT_IDLE)
+        {
             let key = self.editor.draft_key();
             if self.editor.dirty {
                 store.draft(&key, &self.editor.text());
@@ -717,7 +838,8 @@ impl App {
 
         if let Some(id) = self.open_chat {
             let dirty = self.composer_dirty_at;
-            let due = dirty.is_some_and(|t| force || now.duration_since(t) >= Duration::from_millis(400));
+            let due =
+                dirty.is_some_and(|t| force || now.duration_since(t) >= Duration::from_millis(400));
             if due && self.composer != self.draft_saved {
                 store.chat_draft(id, &self.composer);
                 self.draft_saved = self.composer.clone();
@@ -749,7 +871,9 @@ impl App {
                 store.chat_message(job.chat_id, "error", &body);
             }
         }
-        let Some(store) = self.store.clone() else { return };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
         if self.quit_discard {
             // Se eligió salir sin guardar: no se conserva el borrador.
             store.draft_delete(&self.editor.draft_key());
@@ -777,12 +901,17 @@ impl App {
     }
 
     fn shown_list(&self) -> Vec<Panel> {
-        Panel::ALL.into_iter().filter(|p| self.is_shown(*p)).collect()
+        Panel::ALL
+            .into_iter()
+            .filter(|p| self.is_shown(*p))
+            .collect()
     }
 
     pub fn is_inserting(&self) -> bool {
         (self.active_panel == Panel::Editor && self.editor.mode.writes())
-            || (self.active_panel == Panel::Agents && self.open_chat.is_some() && !self.show_agent_pty)
+            || (self.active_panel == Panel::Editor
+                && self.open_chat.is_some()
+                && self.chat_tab_active)
     }
 
     /// Qué ventanas están abiertas: si cambia, se redibuja toda la pantalla para no
@@ -799,6 +928,7 @@ impl App {
             self.psearch_open,
             self.git.is_some(),
             self.parallel.is_some(),
+            self.plugin_ui.is_some(),
             self.confirming(),
             self.prompt.is_some(),
         ]
@@ -809,7 +939,10 @@ impl App {
 
     /// Hay una confirmación pendiente (se muestra como tarjeta en el centro).
     pub fn confirming(&self) -> bool {
-        self.quit_armed || self.close_armed
+        self.quit_armed
+            || self.close_armed
+            || self.mcp_confirm.is_some()
+            || self.chat_delete_confirm.is_some()
     }
 
     /// Hay algún chat respondiendo.
@@ -929,7 +1062,10 @@ impl App {
         if list.is_empty() {
             return;
         }
-        let pos = list.iter().position(|p| *p == self.active_panel).unwrap_or(0) as isize;
+        let pos = list
+            .iter()
+            .position(|p| *p == self.active_panel)
+            .unwrap_or(0) as isize;
         let next = list[(pos + delta).rem_euclid(list.len() as isize) as usize];
         self.focus(next);
     }
@@ -1021,8 +1157,8 @@ impl App {
         self.chat_scroll = 0;
         self.composer_dirty_at = None;
         self.show_agent_pty = false;
-        self.shown[Panel::Agents as usize] = true;
-        self.active_panel = Panel::Agents;
+        self.chat_tab_active = true;
+        self.focus(Panel::Editor);
     }
 
     fn stash_draft(&mut self) {
@@ -1054,12 +1190,24 @@ impl App {
             if asking {
                 // Un número (con o sin /) elige esa opción; otro texto es la respuesta escrita.
                 let typed = self.composer.trim().to_owned();
-                let n = typed.strip_prefix('/').unwrap_or(&typed).parse::<usize>().ok();
+                let n = typed
+                    .strip_prefix('/')
+                    .unwrap_or(&typed)
+                    .parse::<usize>()
+                    .ok();
                 let (count, takes_text) = self
                     .job(id)
                     .and_then(|j| j.questions.front())
                     .map(|q| (q.choices.len(), q.takes_text()))
                     .unwrap_or((0, false));
+                let opens_url = n
+                    .and_then(|choice| choice.checked_sub(1))
+                    .and_then(|choice| {
+                        self.job(id)
+                            .and_then(|job| job.questions.front())
+                            .and_then(|question| question.choices.get(choice))
+                    })
+                    .is_some_and(|choice| choice.open_url.is_some());
                 let sent = match (n, self.job_mut(id)) {
                     (Some(n), Some(job)) if n >= 1 && n <= count => job.choose(n - 1),
                     (_, Some(job)) if takes_text && !typed.is_empty() => job.answer_text(&typed),
@@ -1068,11 +1216,18 @@ impl App {
                 if sent {
                     self.composer.clear();
                     self.touch_composer();
-                    self.notice = "Respuesta enviada al agente".into();
+                    self.notice = if opens_url {
+                        "Enlace abierto. Termina la autenticación y después elige «Ya lo abrí»."
+                            .into()
+                    } else {
+                        "Respuesta enviada al agente".into()
+                    };
                 } else if takes_text {
-                    self.notice = "Escribe tu respuesta (o el número de una opción) y pulsa Enter".into();
+                    self.notice =
+                        "Escribe tu respuesta (o el número de una opción) y pulsa Enter".into();
                 } else {
-                    self.notice = format!("Escribe el número de una opción (1 a {count}) y pulsa Enter");
+                    self.notice =
+                        format!("Escribe el número de una opción (1 a {count}) y pulsa Enter");
                 }
             } else {
                 self.notice = "espera a que termine la respuesta".into();
@@ -1122,8 +1277,70 @@ impl App {
     /// Envía `text` al agente del chat. `record` = guardarlo como mensaje nuevo (false
     /// al reintentar uno que ya está en el historial sin respuesta).
     fn start_turn(&mut self, id: i64, text: String, record: bool) {
-        let Some(idx) = self.chats.iter().position(|c| c.id == id) else { return };
+        let Some(idx) = self.chats.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let root = self.tree.root.clone();
         let agent = self.chats[idx].agent.clone();
+        let local_config = if agent.starts_with("local:") {
+            match crate::local_model::Config::load(&root) {
+                Ok(config) => Some(config),
+                Err(error) => {
+                    self.notice = format!("Configuración de IA local inválida: {error}");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let mcp_config = if local_config.is_some() {
+            crate::mcp::Config::default()
+        } else {
+            match crate::mcp::Config::load(&root) {
+                Ok(config) => config,
+                Err(error) => {
+                    self.notice = format!("Configuración MCP inválida: {error}");
+                    return;
+                }
+            }
+        };
+        let mcp_servers = match mcp_config.acp_servers(&root) {
+            Ok(servers) => servers,
+            Err(error) => {
+                self.notice = format!("Configuración MCP inválida: {error}");
+                return;
+            }
+        };
+        let codex_mcp_args = match mcp_config.codex_overrides(&root) {
+            Ok(args) => args,
+            Err(error) => {
+                self.notice = format!("Configuración MCP inválida: {error}");
+                return;
+            }
+        };
+        if !mcp_config.is_empty() && self.mcp_approved.get(&root) != Some(&mcp_config) {
+            let summary = mcp_config.approval_summary();
+            let message = format!(
+                "El repo solicita conectar estos servidores MCP:\n{}\n\nSe ejecutarán con tus permisos. Se muestran los nombres de variables, no sus valores.\n\n↑↓/PgUp/PgDn revisar · y permitir · n/Esc cancelar",
+                summary
+                    .iter()
+                    .map(|line| format!("  {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            self.notice = message.clone();
+            self.mcp_confirm = Some(McpConfirm {
+                root,
+                config: mcp_config,
+                message,
+                scroll: 0,
+                chat_id: id,
+                text,
+                record,
+            });
+            return;
+        }
+        let mcp_path = (!mcp_config.is_empty()).then(|| crate::mcp::Config::path(&root));
         let session = self.chats[idx].cli_session.clone();
         let mut prior: Vec<(String, String)> = self.chats[idx]
             .messages
@@ -1147,8 +1364,10 @@ impl App {
                 role: "user".into(),
                 body: text.clone(),
             });
-            if self.chats[idx].messages.len() == 1 || preset == Some(self.chats[idx].title.as_str()) {
-                self.chats[idx].title = text.chars().take(42).collect::<String>().replace('\n', " ");
+            if self.chats[idx].messages.len() == 1 || preset == Some(self.chats[idx].title.as_str())
+            {
+                self.chats[idx].title =
+                    text.chars().take(42).collect::<String>().replace('\n', " ");
             }
             self.composer.clear();
             self.chats[idx].draft.clear();
@@ -1158,7 +1377,13 @@ impl App {
         let title = self.chats[idx].title.clone();
         self.chat_scroll = 0;
         if let Some(st) = &self.store {
-            st.upsert_chat(id, &agent, &title, session.as_deref(), &self.chats[idx].draft);
+            st.upsert_chat(
+                id,
+                &agent,
+                &title,
+                session.as_deref(),
+                &self.chats[idx].draft,
+            );
             if record {
                 st.chat_message(id, "user", &text);
             }
@@ -1175,9 +1400,59 @@ impl App {
             }
             None => (self.tree.root.clone(), self.checkpoints()),
         };
-        self.chat_jobs.push(crate::chat::start(id, &agent, cwd, prompt, session, shadow));
-        let label = preset.unwrap_or("el agente");
+        self.chat_jobs.push(crate::chat::start(
+            id,
+            &agent,
+            cwd,
+            prompt,
+            session,
+            shadow,
+            mcp_servers,
+            mcp_path,
+            codex_mcp_args,
+            local_config,
+        ));
+        let label = agent
+            .strip_prefix("local:")
+            .map(|model| format!("el modelo local «{model}»"))
+            .unwrap_or_else(|| preset.unwrap_or("el agente").to_string());
         self.notice = format!("{label} está respondiendo — la conversación ya quedó guardada");
+    }
+
+    fn mcp_confirm_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up | KeyCode::PageUp => {
+                if let Some(confirm) = &mut self.mcp_confirm {
+                    confirm.scroll = confirm
+                        .scroll
+                        .saturating_sub(if key.code == KeyCode::PageUp { 8 } else { 1 });
+                }
+            }
+            KeyCode::Down | KeyCode::PageDown => {
+                if let Some(confirm) = &mut self.mcp_confirm {
+                    confirm.scroll = confirm
+                        .scroll
+                        .saturating_add(if key.code == KeyCode::PageDown { 8 } else { 1 });
+                }
+            }
+            KeyCode::Char('y' | 'Y') => {
+                let Some(confirm) = self.mcp_confirm.take() else {
+                    return;
+                };
+                self.mcp_approved
+                    .insert(confirm.root.clone(), confirm.config);
+                self.start_turn(confirm.chat_id, confirm.text, confirm.record);
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                self.mcp_confirm = None;
+                self.notice = "Conexión MCP cancelada; el mensaje sigue en el borrador".into();
+            }
+            _ => {
+                if let Some(confirm) = &self.mcp_confirm {
+                    self.notice = confirm.message.clone();
+                }
+            }
+        }
     }
 
     pub fn poll_chat(&mut self) -> bool {
@@ -1210,7 +1485,9 @@ impl App {
 
     /// Guarda la respuesta de un turno terminado y el resumen de cambios, si los hubo.
     fn finish_turn(&mut self, id: i64, result: crate::chat::TurnResult) {
-        let Some(c) = self.chats.iter_mut().find(|c| c.id == id) else { return };
+        let Some(c) = self.chats.iter_mut().find(|c| c.id == id) else {
+            return;
+        };
         if let Some(sid) = &result.session {
             c.cli_session = Some(sid.clone());
         }
@@ -1232,7 +1509,10 @@ impl App {
         });
         if let Some(body) = &summary {
             if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
-                c.messages.push(crate::persist::StoredMsg { role: "changes".into(), body: body.clone() });
+                c.messages.push(crate::persist::StoredMsg {
+                    role: "changes".into(),
+                    body: body.clone(),
+                });
             }
             if self.open_chat == Some(id) {
                 self.notice = "El agente cambió archivos · Ctrl+D para revisar".into();
@@ -1244,7 +1524,10 @@ impl App {
         let usage = (!result.usage.is_empty()).then(|| result.usage.to_body());
         if let Some(body) = &usage {
             if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
-                c.messages.push(crate::persist::StoredMsg { role: "usage".into(), body: body.clone() });
+                c.messages.push(crate::persist::StoredMsg {
+                    role: "usage".into(),
+                    body: body.clone(),
+                });
             }
             if let Some(st) = &self.store {
                 st.chat_message(id, "usage", body);
@@ -1315,11 +1598,18 @@ impl App {
         } else {
             String::new()
         };
-        self.parallel = Some(ParallelUi { agents, sel: 0, text: String::new(), note });
+        self.parallel = Some(ParallelUi {
+            agents,
+            sel: 0,
+            text: String::new(),
+            note,
+        });
     }
 
     fn parallel_key(&mut self, key: KeyEvent) {
-        let Some(p) = self.parallel.as_mut() else { return };
+        let Some(p) = self.parallel.as_mut() else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.parallel = None,
@@ -1344,7 +1634,9 @@ impl App {
 
     /// Crea una copia del repo y un chat por agente elegido, y les manda el encargo.
     fn launch_parallel(&mut self) {
-        let Some(p) = self.parallel.as_mut() else { return };
+        let Some(p) = self.parallel.as_mut() else {
+            return;
+        };
         let text = p.text.trim().to_owned();
         let chosen: Vec<&'static str> = p.agents.iter().filter(|a| a.2).map(|a| a.0).collect();
         if text.is_empty() {
@@ -1368,7 +1660,10 @@ impl App {
                     return;
                 }
             };
-            let name = PRESETS.iter().find(|p| p.command == *agent).map_or(*agent, |p| p.name);
+            let name = PRESETS
+                .iter()
+                .find(|p| p.command == *agent)
+                .map_or(*agent, |p| p.name);
             let id = crate::persist::new_session_id();
             let title = format!("⇉ {short} · {name}");
             let meta = w.to_body();
@@ -1382,7 +1677,10 @@ impl App {
                 title,
                 cli_session: None,
                 draft: String::new(),
-                messages: vec![crate::persist::StoredMsg { role: "worktree".into(), body: meta }],
+                messages: vec![crate::persist::StoredMsg {
+                    role: "worktree".into(),
+                    body: meta,
+                }],
             });
             ids.push(id);
         }
@@ -1402,7 +1700,9 @@ impl App {
 
     /// T en la revisión de un chat en paralelo: trae al repo todo lo que hizo ese agente.
     fn bring_worktree(&mut self, id: i64) {
-        let Some(w) = self.worktree_of(id) else { return };
+        let Some(w) = self.worktree_of(id) else {
+            return;
+        };
         let main = match self.shadow_for_root() {
             Some(s) => s,
             None => {
@@ -1421,7 +1721,8 @@ impl App {
                     .collect();
                 self.reload_files(&open);
                 self.tree.refresh();
-                self.notice = format!("Traídos {n} archivos al repo · Alt+G para verlos o descartarlos");
+                self.notice =
+                    format!("Traídos {n} archivos al repo · Alt+G para verlos o descartarlos");
             }
             Err(e) => self.notice = e,
         }
@@ -1437,7 +1738,9 @@ impl App {
     /// Abre la revisión del último turno con cambios del chat abierto.
     fn open_review(&mut self) {
         let Some(id) = self.open_chat else { return };
-        let Some(chat) = self.chats.iter().find(|c| c.id == id) else { return };
+        let Some(chat) = self.chats.iter().find(|c| c.id == id) else {
+            return;
+        };
         let Some((index, body)) = chat
             .messages
             .iter()
@@ -1450,7 +1753,8 @@ impl App {
             return;
         };
         let Some(shadow) = self.shadow_for(id) else {
-            self.notice = "No se pudo abrir los puntos de restauración (¿está git instalado?)".into();
+            self.notice =
+                "No se pudo abrir los puntos de restauración (¿está git instalado?)".into();
             return;
         };
         match crate::review::Review::from_message(shadow, id, index, &body) {
@@ -1460,7 +1764,9 @@ impl App {
     }
 
     fn review_key(&mut self, key: KeyEvent) {
-        let Some(r) = self.review.as_mut() else { return };
+        let Some(r) = self.review.as_mut() else {
+            return;
+        };
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         r.note.clear();
         match key.code {
@@ -1499,7 +1805,9 @@ impl App {
 
     /// Guarda las decisiones en el resumen del chat y recarga el editor si su archivo cambió.
     fn sync_review(&mut self) {
-        let Some(r) = self.review.as_mut() else { return };
+        let Some(r) = self.review.as_mut() else {
+            return;
+        };
         let touched = std::mem::take(&mut r.touched);
         let (chat_id, index, body) = (r.chat_id, r.msg_index, r.body());
         if let Some(m) = self
@@ -1518,7 +1826,8 @@ impl App {
         let paths: Vec<PathBuf> = touched.iter().map(|t| self.tree.root.join(t)).collect();
         if self.reload_files(&paths) {
             if let Some(r) = self.review.as_mut() {
-                r.note.push_str(" · el editor tiene cambios sin guardar de ese archivo");
+                r.note
+                    .push_str(" · el editor tiene cambios sin guardar de ese archivo");
             }
         }
     }
@@ -1538,7 +1847,9 @@ impl App {
                 }
             }
         }
-        let Some(open) = self.editor.path.clone() else { return false };
+        let Some(open) = self.editor.path.clone() else {
+            return false;
+        };
         if !paths.contains(&open) {
             return false;
         }
@@ -1589,9 +1900,18 @@ impl App {
                 }
                 crate::lsp::Event::NotFound(msg) => self.notice = msg,
                 crate::lsp::Event::Completions { path, line, items } => {
-                    if self.editor.path.as_ref() == Some(&path) && self.editor.cy == line && !items.is_empty() {
+                    if self.editor.path.as_ref() == Some(&path)
+                        && self.editor.cy == line
+                        && !items.is_empty()
+                    {
                         let start = self.editor.word_start();
-                        self.completion = Some(CompletionUi { items, shown: vec![], sel: 0, line, start });
+                        self.completion = Some(CompletionUi {
+                            items,
+                            shown: vec![],
+                            sel: 0,
+                            line,
+                            start,
+                        });
                         self.refilter_completion();
                     }
                 }
@@ -1602,11 +1922,17 @@ impl App {
 
     /// Diagnósticos del archivo abierto.
     pub fn diags(&self) -> &[crate::lsp::Diag] {
-        self.editor.path.as_ref().and_then(|p| self.lsp.diags.get(p)).map_or(&[], Vec::as_slice)
+        self.editor
+            .path
+            .as_ref()
+            .and_then(|p| self.lsp.diags.get(p))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn goto_definition(&mut self) {
-        let Some(path) = self.editor.path.clone() else { return };
+        let Some(path) = self.editor.path.clone() else {
+            return;
+        };
         let line = &self.editor.lines[self.editor.cy];
         let c16 = crate::lsp::to_utf16(line, self.editor.cx);
         if !self.lsp.definition(&path, self.editor.cy, c16) {
@@ -1615,7 +1941,9 @@ impl App {
     }
 
     fn request_completion(&mut self) {
-        let Some(path) = self.editor.path.clone() else { return };
+        let Some(path) = self.editor.path.clone() else {
+            return;
+        };
         let line = &self.editor.lines[self.editor.cy];
         let c16 = crate::lsp::to_utf16(line, self.editor.cx);
         // Primero los cambios pendientes, para que el servidor vea lo último escrito.
@@ -1633,7 +1961,12 @@ impl App {
             .diags()
             .iter()
             .filter(|d| d.line < self.editor.lines.len())
-            .map(|d| (d.line, crate::lsp::from_utf16(&self.editor.lines[d.line], d.start16)))
+            .map(|d| {
+                (
+                    d.line,
+                    crate::lsp::from_utf16(&self.editor.lines[d.line], d.start16),
+                )
+            })
             .collect();
         if spots.is_empty() {
             self.notice = "Sin errores ni advertencias en este archivo".into();
@@ -1667,20 +2000,34 @@ impl App {
         if let KeyCode::Char(c) = key.code {
             let line = &self.editor.lines[self.editor.cy];
             let before: Vec<char> = line.chars().take(self.editor.cx).collect();
-            let trigger = c == '.' || (c == ':' && before.len() >= 2 && before[before.len() - 2] == ':');
-            if trigger && self.editor.mode.writes() && self.editor.path.as_ref().is_some_and(|p| self.lsp.has_server(p)) {
+            let trigger =
+                c == '.' || (c == ':' && before.len() >= 2 && before[before.len() - 2] == ':');
+            if trigger
+                && self.editor.mode.writes()
+                && self
+                    .editor
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| self.lsp.has_server(p))
+            {
                 self.request_completion();
             }
         }
     }
 
     fn refilter_completion(&mut self) {
-        let Some(c) = self.completion.as_mut() else { return };
+        let Some(c) = self.completion.as_mut() else {
+            return;
+        };
         if self.editor.cy != c.line || self.editor.cx < c.start {
             self.completion = None;
             return;
         }
-        let prefix: String = self.editor.lines[c.line].chars().skip(c.start).take(self.editor.cx - c.start).collect();
+        let prefix: String = self.editor.lines[c.line]
+            .chars()
+            .skip(c.start)
+            .take(self.editor.cx - c.start)
+            .collect();
         let p = prefix.to_lowercase();
         let mut starts: Vec<usize> = vec![];
         let mut contains: Vec<usize> = vec![];
@@ -1702,13 +2049,17 @@ impl App {
 
     /// Teclas con el autocompletado abierto. Devuelve true si las consumió.
     fn completion_key(&mut self, key: KeyEvent) -> bool {
-        let Some(c) = self.completion.as_mut() else { return false };
+        let Some(c) = self.completion.as_mut() else {
+            return false;
+        };
         match key.code {
             KeyCode::Esc => self.completion = None,
             KeyCode::Up => c.sel = (c.sel + c.shown.len() - 1) % c.shown.len().max(1),
             KeyCode::Down => c.sel = (c.sel + 1) % c.shown.len().max(1),
             KeyCode::Enter | KeyCode::Tab => {
-                let Some(it) = c.shown.get(c.sel).and_then(|i| c.items.get(*i)).cloned() else { return false };
+                let Some(it) = c.shown.get(c.sel).and_then(|i| c.items.get(*i)).cloned() else {
+                    return false;
+                };
                 let start = c.start;
                 self.completion = None;
                 self.editor.replace_before_cursor(start, &it.insert);
@@ -1788,44 +2139,25 @@ impl App {
         }
     }
 
-    /// `install` escribe el instalador oficial en la terminal y lo ejecuta.
-    fn launch_preset(&mut self, preset: usize, install: bool) {
-        let Some(p) = PRESETS.get(preset) else { return };
-        let cwd = self.tree.root.clone();
-        let (name, initial, notice) = if install {
-            if p.install.is_empty() {
-                return;
-            }
-            (
-                format!("instalar {}", p.command),
-                Some(p.install),
-                format!("instalando {} en tu terminal — al terminar, F7 abre otro chat", p.name),
-            )
-        } else {
-            let name = if p.command.is_empty() {
-                "shell".into()
-            } else {
-                p.command.into()
-            };
-            let initial = if p.command.is_empty() { None } else { Some(p.command) };
-            (name, initial, String::new())
+    fn install_agent(&mut self, index: usize) {
+        let Some(p) = PRESETS.get(index).filter(|p| !p.install.is_empty()) else {
+            return;
         };
-        match self.agents.spawn(&cwd, Some(&name), initial) {
+        match self.agents.install(&self.tree.root, index, p) {
             Ok(()) => {
                 self.show_agent_pty = true;
-                self.shown[Panel::Agents as usize] = true;
-                self.active_panel = Panel::Agents;
-                if !notice.is_empty() {
-                    self.notice = notice;
-                }
+                self.focus(Panel::Agents);
+                self.notice.clear();
             }
-            Err(e) => self.notice = format!("no se pudo lanzar el agente: {e}"),
+            Err(e) => self.notice = format!("No se pudo iniciar el instalador: {e}"),
         }
     }
 
     /// Indexa el proyecto en segundo plano (vectores en SQLite + `.zk/INDEX.md`).
     pub fn start_index(&mut self) {
-        let Some(store) = self.store.clone() else { return };
+        let Some(store) = self.store.clone() else {
+            return;
+        };
         let root = self.tree.root.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.kb_rx = Some(rx);
@@ -1847,9 +2179,85 @@ impl App {
         self.active_panel = Panel::Agents;
         self.leader = false;
         self.installer = None;
-        let n = PRESETS.len().max(1);
-        self.agent_pick = self.agent_pick.min(n - 1);
-        self.launcher = Some(self.agent_pick);
+        self.agent_query.clear();
+        self.launcher = Some(0);
+    }
+
+    pub fn agent_choices(&self) -> Vec<AgentChoice> {
+        let query = self.agent_query.to_lowercase();
+        let mut choices: Vec<AgentChoice> = PRESETS
+            .iter()
+            .enumerate()
+            .map(|(id, preset)| AgentChoice {
+                id,
+                name: preset.name.to_string(),
+                description: preset.desc.to_string(),
+            })
+            .collect();
+        let model = crate::local_model::Config::load(&self.tree.root)
+            .unwrap_or_default()
+            .model;
+        choices.push(AgentChoice {
+            id: PRESETS.len(),
+            name: format!("IA local · {model}"),
+            description: "OpenAI-compatible · modelo en tu equipo".into(),
+        });
+        choices
+            .into_iter()
+            .filter(|choice| {
+                query.is_empty()
+                    || choice.name.to_lowercase().contains(&query)
+                    || choice.description.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    fn spawn_local_agent(&mut self) {
+        self.launcher = None;
+        let root = self.tree.root.clone();
+        let existed = crate::local_model::Config::path(&root).exists();
+        if let Err(error) = crate::local_model::Config::write_default(&root) {
+            self.notice = error;
+            return;
+        }
+        let config = match crate::local_model::Config::load(&root) {
+            Ok(config) => config,
+            Err(error) => {
+                self.notice = format!("Configuración de IA local inválida: {error}");
+                return;
+            }
+        };
+        let agent = format!("local:{}", config.model);
+        let title = format!("Local · {}", config.model);
+        self.create_chat(&agent, &title);
+        if !existed {
+            self.notice = "Se creó .zk/local-model.json con los valores de Ollama por defecto; ajusta baseUrl y model si tu servidor local usa otros valores.".into();
+        }
+    }
+
+    fn open_local_model_config(&mut self) {
+        match crate::local_model::Config::write_default(&self.tree.root) {
+            Ok(path) => {
+                self.open_file(path);
+                self.notice = "Configura baseUrl y model en .zk/local-model.json; el endpoint debe ser local (loopback) y compatible con OpenAI Chat Completions.".into();
+            }
+            Err(error) => self.notice = error,
+        }
+    }
+
+    fn open_mcp_config(&mut self) {
+        let path = crate::mcp::Config::path(&self.tree.root);
+        if !path.exists() {
+            let contents = "{\n  \"mcpServers\": {}\n}\n";
+            if let Err(error) = std::fs::create_dir_all(path.parent().unwrap_or(&self.tree.root))
+                .and_then(|_| std::fs::write(&path, contents))
+            {
+                self.notice = format!("No se pudo crear {}: {error}", path.display());
+                return;
+            }
+        }
+        self.open_file(path);
+        self.notice = "MCP por repo: edita mcpServers; los comandos configurados se ejecutan con permisos de tu usuario. No guardes secretos en un archivo versionado.".into();
     }
 
     /// F8 / F9: el chat siguiente o anterior. En la terminal, cambia de pestaña.
@@ -1861,7 +2269,9 @@ impl App {
                 self.open_launcher();
                 return;
             }
-            let cur = self.open_chat.and_then(|id| self.chats.iter().position(|c| c.id == id));
+            let cur = self
+                .open_chat
+                .and_then(|id| self.chats.iter().position(|c| c.id == id));
             let n = self.chats.len() as isize;
             let idx = match cur {
                 Some(i) => (i as isize + delta).rem_euclid(n) as usize,
@@ -1909,6 +2319,9 @@ impl App {
 
     /// Rueda del ratón: desplaza el chat o la terminal que está bajo el puntero.
     pub fn on_wheel(&mut self, x: u16, y: u16, delta: i16) {
+        if self.mcp_confirm.is_some() {
+            return;
+        }
         if let Some(r) = self.review.as_mut() {
             r.scroll = (r.scroll as isize - delta as isize).max(0) as usize;
             return;
@@ -1921,7 +2334,18 @@ impl App {
             self.help_scroll = (self.help_scroll as isize - delta as isize).max(0) as usize;
             return;
         }
-        if self.intro || self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() || self.parallel.is_some() {
+        if self.intro
+            || self.show_help
+            || self.launcher.is_some()
+            || self.settings.is_some()
+            || self.installer.is_some()
+            || self.review.is_some()
+            || self.picker.is_some()
+            || self.psearch_open
+            || self.git.is_some()
+            || self.parallel.is_some()
+            || self.chat_delete_confirm.is_some()
+        {
             return;
         }
         let panel = self
@@ -1929,22 +2353,32 @@ impl App {
             .iter()
             .rev()
             .filter(|z| matches!(z.kind, ZoneKind::Panel(_)))
-            .find(|z| x >= z.x && y >= z.y && x < z.x.saturating_add(z.w) && y < z.y.saturating_add(z.h))
+            .find(|z| {
+                x >= z.x && y >= z.y && x < z.x.saturating_add(z.w) && y < z.y.saturating_add(z.h)
+            })
             .map(|z| match z.kind {
                 ZoneKind::Panel(p) => p,
                 _ => unreachable!(),
             });
         let Some(panel) = panel else { return };
         // Sobre la fila de pestañas del editor, la rueda cambia de pestaña.
-        let on_tabs = self.zones.iter().any(|z| matches!(z.kind, ZoneKind::Tab { panel: Panel::Editor, .. }) && z.y == y);
+        let on_tabs = self.zones.iter().any(|z| {
+            matches!(
+                z.kind,
+                ZoneKind::Tab {
+                    panel: Panel::Editor,
+                    ..
+                }
+            ) && z.y == y
+        });
         if panel == Panel::Editor && on_tabs {
             self.cycle_editor_tab(if delta > 0 { -1 } else { 1 });
+        } else if panel == Panel::Editor && self.chat_tab_active && self.open_chat.is_some() {
+            self.scroll_chat(delta);
         } else if panel == Panel::Editor {
             self.editor.scroll_view(-(delta as isize));
         } else if panel == Panel::Files {
             self.tree.scroll_view(-(delta as isize));
-        } else if panel == Panel::Agents && self.open_chat.is_some() && !self.show_agent_pty {
-            self.scroll_chat(delta);
         } else if panel.is_pty() {
             if let Some(s) = self.pty_mut(panel).active_mut() {
                 s.scroll_by(delta as isize);
@@ -1963,7 +2397,23 @@ impl App {
 
     /// Clic izquierdo: enfoca el panel, cambia de chat o abre el menú de nuevo chat.
     pub fn on_click(&mut self, x: u16, y: u16) {
-        if self.intro || self.show_help || self.launcher.is_some() || self.settings.is_some() || self.installer.is_some() || self.review.is_some() || self.picker.is_some() || self.psearch_open || self.git.is_some() || self.parallel.is_some() {
+        if self.mcp_confirm.is_some() {
+            return;
+        }
+        if self.plugin_ui.is_some() {
+            return;
+        }
+        if self.intro
+            || self.show_help
+            || self.launcher.is_some()
+            || self.settings.is_some()
+            || self.installer.is_some()
+            || self.review.is_some()
+            || self.picker.is_some()
+            || self.psearch_open
+            || self.git.is_some()
+            || self.parallel.is_some()
+        {
             return;
         }
         if self.editor_click(x, y, false) {
@@ -1973,12 +2423,17 @@ impl App {
             .zones
             .iter()
             .rev()
-            .find(|z| x >= z.x && y >= z.y && x < z.x.saturating_add(z.w) && y < z.y.saturating_add(z.h))
+            .find(|z| {
+                x >= z.x && y >= z.y && x < z.x.saturating_add(z.w) && y < z.y.saturating_add(z.h)
+            })
             .map(|z| z.kind);
         let Some(kind) = kind else { return };
         match kind {
             ZoneKind::Panel(p) => self.focus(p),
-            ZoneKind::Tab { panel: Panel::Editor, index } => {
+            ZoneKind::Tab {
+                panel: Panel::Editor,
+                index,
+            } => {
                 self.focus(Panel::Editor);
                 self.switch_tab(index);
             }
@@ -1998,18 +2453,26 @@ impl App {
             ZoneKind::NewAgent => self.open_launcher(),
             ZoneKind::NewTerm => self.spawn_shell(),
             ZoneKind::OpenChat(id) => self.enter_chat(id),
-            ZoneKind::PickPreset(i) => self.spawn_agent(i),
+            ZoneKind::ChatTab => {
+                self.focus(Panel::Editor);
+                self.chat_tab_active = true;
+            }
+            ZoneKind::SwitchRepo(index) => {
+                if let Some(root) = self.open_roots.get(index) {
+                    self.switch_to = Some(root.clone());
+                }
+            }
             ZoneKind::Parallel => self.open_parallel(),
         }
     }
 
     fn close_tab(&mut self, p: Panel) {
         if p == Panel::Agents && !self.show_agent_pty {
-            let id = self.open_chat.or_else(|| {
-                self.chats.get(self.agent_pick).map(|c| c.id)
-            });
+            let id = self
+                .open_chat
+                .or_else(|| self.chats.get(self.agent_pick).map(|c| c.id));
             if let Some(id) = id {
-                self.close_chat(id);
+                self.request_delete_chat(id);
             }
             return;
         }
@@ -2034,6 +2497,7 @@ impl App {
         self.chats.retain(|c| c.id != id);
         if self.open_chat == Some(id) {
             self.open_chat = None;
+            self.chat_tab_active = false;
             self.composer.clear();
             self.draft_saved.clear();
         }
@@ -2049,13 +2513,51 @@ impl App {
         }
     }
 
+    fn request_delete_chat(&mut self, id: i64) {
+        let Some(chat) = self.chats.iter().find(|chat| chat.id == id) else {
+            return;
+        };
+        self.chat_delete_confirm = Some(id);
+        self.notice = format!(
+            "¿Eliminar la conversación «{}» y todo su historial?\n\nEsta acción no se puede deshacer.",
+            chat.title
+        );
+    }
+
+    fn chat_delete_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                let Some(id) = self.chat_delete_confirm.take() else {
+                    return;
+                };
+                self.close_chat(id);
+                self.agent_pick = self.agent_pick.min(self.chats.len());
+                self.notice = "Conversación eliminada".into();
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                self.chat_delete_confirm = None;
+                self.notice = "Se conservó la conversación".into();
+            }
+            _ => {}
+        }
+    }
+
     pub fn on_paste(&mut self, text: &str) {
+        if self.mcp_confirm.is_some() {
+            return;
+        }
+        if self.chat_delete_confirm.is_some() {
+            return;
+        }
+        if self.plugin_ui.is_some() {
+            return;
+        }
         match self.active_panel {
-            Panel::Editor => self.editor.paste(text),
-            Panel::Agents if self.open_chat.is_some() && !self.show_agent_pty => {
+            Panel::Editor if self.chat_tab_active && self.open_chat.is_some() => {
                 self.composer.push_str(text);
                 self.touch_composer();
             }
+            Panel::Editor => self.editor.paste(text),
             Panel::Agents | Panel::Terminal => {
                 let p = self.active_panel;
                 if let Some(s) = self.pty_mut(p).active_mut() {
@@ -2085,7 +2587,10 @@ impl App {
             if alive > 0 {
                 what.push(format!("{alive} sesión(es) activa(s)"));
             }
-            self.notice = format!("Hay {}.\n\nCtrl+Q otra vez para salir igual.", what.join(" y "));
+            self.notice = format!(
+                "Hay {}.\n\nCtrl+Q otra vez para salir igual.",
+                what.join(" y ")
+            );
         } else {
             self.quit_discard = dirty;
             self.should_quit = true;
@@ -2100,7 +2605,10 @@ impl App {
                 KeyCode::Char('q') => true,
                 // Ctrl+C debe llegar al proceso (para parar `npm run dev`) y,
                 // en el editor, copia (como en VS Code).
-                KeyCode::Char('c') => !in_pty && !(self.active_panel == Panel::Editor && self.editor.mode == Mode::Edit),
+                KeyCode::Char('c') => {
+                    !in_pty
+                        && !(self.active_panel == Panel::Editor && self.editor.mode == Mode::Edit)
+                }
                 _ => false,
             };
         if !is_quit {
@@ -2144,6 +2652,16 @@ impl App {
             return;
         }
 
+        if self.mcp_confirm.is_some() {
+            self.mcp_confirm_key(key);
+            return;
+        }
+
+        if self.chat_delete_confirm.is_some() {
+            self.chat_delete_key(key);
+            return;
+        }
+
         if is_quit {
             self.request_quit();
             return;
@@ -2169,12 +2687,19 @@ impl App {
             return;
         }
 
+        if self.plugin_ui.is_some() {
+            self.plugin_key(key);
+            return;
+        }
+
         if self.prompt.is_some() {
             self.prompt_key(key);
             return;
         }
 
-        if self.psearch_open && !(key.modifiers.contains(KeyModifiers::ALT) && key.code != KeyCode::Char('f')) {
+        if self.psearch_open
+            && !(key.modifiers.contains(KeyModifiers::ALT) && key.code != KeyCode::Char('f'))
+        {
             if key.modifiers.contains(KeyModifiers::ALT) {
                 return; // Alt+F con la búsqueda ya abierta: nada.
             }
@@ -2268,13 +2793,14 @@ impl App {
             return;
         }
 
-        // El panel de agentes es el chat propio, salvo cuando se está instalando un CLI.
+        // El chat se escribe en su pestaña del editor; la columna de agentes solo navega.
+        if self.active_panel == Panel::Editor && self.chat_tab_active && self.open_chat.is_some() {
+            self.chat_key(key);
+            return;
+        }
+
         if self.active_panel == Panel::Agents && !self.show_agent_pty {
-            if self.open_chat.is_some() {
-                self.chat_key(key);
-            } else {
-                self.chat_list_key(key);
-            }
+            self.chat_list_key(key);
             return;
         }
 
@@ -2354,29 +2880,36 @@ impl App {
     }
 
     fn launcher_key(&mut self, key: KeyEvent, sel: usize) {
-        let n = PRESETS.len();
+        let choices = self.agent_choices();
+        let n = choices.len();
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(7) => self.launcher = None,
-            KeyCode::Up | KeyCode::Char('k') => {
-                let i = (sel + n - 1) % n;
-                self.launcher = Some(i);
-                self.agent_pick = i;
+            KeyCode::Esc | KeyCode::F(7) => self.launcher = None,
+            KeyCode::Up => {
+                if n > 0 {
+                    self.launcher = Some((sel + n - 1) % n);
+                }
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let i = (sel + 1) % n;
-                self.launcher = Some(i);
-                self.agent_pick = i;
+            KeyCode::Down => {
+                if n > 0 {
+                    self.launcher = Some((sel + 1) % n);
+                }
             }
             KeyCode::Enter => {
-                self.launcher = None;
-                self.spawn_agent(sel);
-            }
-            KeyCode::Char(c @ '1'..='9') => {
-                let i = c as usize - '1' as usize;
-                if i < n {
-                    self.launcher = None;
-                    self.spawn_agent(i);
+                if let Some(choice) = choices.get(sel) {
+                    if choice.id < PRESETS.len() {
+                        self.spawn_agent(choice.id);
+                    } else {
+                        self.spawn_local_agent();
+                    }
                 }
+            }
+            KeyCode::Backspace => {
+                self.agent_query.pop();
+                self.launcher = Some(0);
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.agent_query.push(c);
+                self.launcher = Some(0);
             }
             _ => {}
         }
@@ -2399,7 +2932,7 @@ impl App {
             }
             KeyCode::Enter => {
                 self.installer = None;
-                self.launch_preset(sel, true);
+                self.install_agent(sel);
             }
             _ => {}
         }
@@ -2453,22 +2986,39 @@ impl App {
             return;
         }
         let mut pinned = self.recent_files.clone();
-        if let Some(cur) = self.editor.path.as_ref().and_then(|p| p.strip_prefix(&self.tree.root).ok()) {
+        if let Some(cur) = self
+            .editor
+            .path
+            .as_ref()
+            .and_then(|p| p.strip_prefix(&self.tree.root).ok())
+        {
             // El archivo abierto va al final: Ctrl+P + Enter salta al anterior.
             let cur = cur.to_string_lossy().replace('\\', "/");
             pinned.retain(|p| *p != cur);
         }
-        self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Files, files, pinned));
+        self.picker = Some(crate::finder::Picker::new(
+            crate::finder::PickKind::Files,
+            files,
+            pinned,
+        ));
     }
 
     fn open_palette(&mut self) {
-        let items = COMMANDS.iter().map(|(l, k, _)| command_item(l, k)).collect();
-        self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Commands, items, vec![]));
+        let items = COMMANDS
+            .iter()
+            .map(|(l, k, _)| command_item(l, k))
+            .collect();
+        self.picker = Some(crate::finder::Picker::new(
+            crate::finder::PickKind::Commands,
+            items,
+            vec![],
+        ));
     }
 
     pub fn run_command(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::OpenFile => self.open_file_picker(),
+            Cmd::Preview => self.start_prompt(PromptKind::Preview),
             Cmd::SearchProject => self.open_project_search(),
             Cmd::SwitchRepo => self.open_repo_picker(),
             Cmd::Git => self.open_git(),
@@ -2507,12 +3057,23 @@ impl App {
             Cmd::SyncRules => match crate::rules::sync(&self.tree.root) {
                 Ok((wrote, kept)) => {
                     self.tree.refresh();
-                    let mut n = format!("Escritos: {}", if wrote.is_empty() { "ninguno".into() } else { wrote.join(", ") });
+                    let mut n = format!(
+                        "Escritos: {}",
+                        if wrote.is_empty() {
+                            "ninguno".into()
+                        } else {
+                            wrote.join(", ")
+                        }
+                    );
                     if !kept.is_empty() {
-                        n.push_str(&format!(" · sin tocar (tienen contenido propio): {}", kept.join(", ")));
+                        n.push_str(&format!(
+                            " · sin tocar (tienen contenido propio): {}",
+                            kept.join(", ")
+                        ));
                     }
                     self.notice = n;
-                    let paths: Vec<PathBuf> = wrote.iter().map(|w| self.tree.root.join(w)).collect();
+                    let paths: Vec<PathBuf> =
+                        wrote.iter().map(|w| self.tree.root.join(w)).collect();
                     self.reload_files(&paths);
                 }
                 Err(e) => self.notice = e,
@@ -2521,8 +3082,281 @@ impl App {
                 self.start_index();
                 self.notice = "Actualizando el mapa del proyecto en segundo plano…".into();
             }
+            Cmd::Plugins => self.open_plugin_manager(),
+            Cmd::Mcp => self.open_mcp_config(),
+            Cmd::LocalModel => self.open_local_model_config(),
             Cmd::Help => self.show_help = true,
             Cmd::Quit => self.request_quit(),
+        }
+    }
+
+    fn open_plugin_manager(&mut self) {
+        self.show_help = false;
+        self.launcher = None;
+        self.settings = None;
+        self.installer = None;
+        self.leader = false;
+        let mut ui = crate::plugins::PluginUi::new();
+        if self.plugin_rx.is_some() {
+            ui.loading = true;
+            ui.message = "Descarga en curso; espera a que termine".into();
+        }
+        self.plugin_ui = Some(ui);
+    }
+
+    fn plugin_key(&mut self, key: KeyEvent) {
+        let Some(page) = self.plugin_ui.as_ref().map(|ui| ui.page) else {
+            return;
+        };
+        match page {
+            crate::plugins::PluginPage::Plugins => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    if self.plugin_rx.is_none() {
+                        self.plugin_ui = None;
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        let n = ui.plugins.len();
+                        if n > 0 {
+                            ui.plugin_sel = (ui.plugin_sel + n - 1) % n;
+                        }
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        let n = ui.plugins.len();
+                        if n > 0 {
+                            ui.plugin_sel = (ui.plugin_sel + 1) % n;
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        if !ui.plugins.is_empty() {
+                            ui.page = crate::plugins::PluginPage::Entries;
+                            ui.entry_sel = 0;
+                            ui.message.clear();
+                        }
+                    }
+                }
+                KeyCode::Char('g') if self.plugin_rx.is_none() => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        ui.page =
+                            crate::plugins::PluginPage::Input(crate::plugins::PluginInput::Github);
+                        ui.input.clear();
+                        ui.message.clear();
+                    }
+                }
+                KeyCode::Char('l') => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        ui.page =
+                            crate::plugins::PluginPage::Input(crate::plugins::PluginInput::Link);
+                        ui.input.clear();
+                        ui.message.clear();
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        ui.plugins = crate::plugins::discover();
+                        ui.plugin_sel = ui.plugin_sel.min(ui.plugins.len().saturating_sub(1));
+                        ui.message = "Lista actualizada".into();
+                    }
+                }
+                _ => {}
+            },
+            crate::plugins::PluginPage::Entries => match key.code {
+                KeyCode::Esc | KeyCode::Backspace => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        ui.page = crate::plugins::PluginPage::Plugins;
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        let n = ui.entries().len();
+                        if n > 0 {
+                            ui.entry_sel = (ui.entry_sel + n - 1) % n;
+                        }
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        let n = ui.entries().len();
+                        if n > 0 {
+                            ui.entry_sel = (ui.entry_sel + 1) % n;
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        if let Some(command) = ui.entries().get(ui.entry_sel).cloned() {
+                            ui.pending = Some(command);
+                            ui.page = crate::plugins::PluginPage::Confirm;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            crate::plugins::PluginPage::Input(kind) => match key.code {
+                KeyCode::Esc => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        ui.page = crate::plugins::PluginPage::Plugins;
+                        ui.input.clear();
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        ui.input.pop();
+                    }
+                }
+                KeyCode::Enter => {
+                    let input = self
+                        .plugin_ui
+                        .as_ref()
+                        .map(|ui| ui.input.trim().to_owned())
+                        .unwrap_or_default();
+                    self.submit_plugin_input(kind, input);
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+                {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        if ui.input.len() < 512 {
+                            ui.input.push(c);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            crate::plugins::PluginPage::Confirm => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    if let Some(ui) = self.plugin_ui.as_mut() {
+                        ui.page = crate::plugins::PluginPage::Entries;
+                        ui.pending = None;
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let command = self.plugin_ui.as_ref().and_then(|ui| ui.pending.clone());
+                    if let Some(command) = command {
+                        self.run_plugin_command(command);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn submit_plugin_input(&mut self, kind: crate::plugins::PluginInput, input: String) {
+        if input.is_empty() {
+            if let Some(ui) = self.plugin_ui.as_mut() {
+                ui.message = "El campo no puede quedar vacío".into();
+            }
+            return;
+        }
+        match kind {
+            crate::plugins::PluginInput::Github => {
+                let (tx, rx) = mpsc::channel();
+                self.plugin_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let result = crate::plugins::install_github(&input)
+                        .map(|p| format!("Instalado: {}", p.manifest.name));
+                    let _ = tx.send(result);
+                });
+                if let Some(ui) = self.plugin_ui.as_mut() {
+                    ui.page = crate::plugins::PluginPage::Plugins;
+                    ui.loading = true;
+                    ui.message = "Descargando desde GitHub; no se ejecutan comandos de build automáticamente".into();
+                }
+            }
+            crate::plugins::PluginInput::Link => {
+                let path = PathBuf::from(&input);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    self.tree.root.join(path)
+                };
+                let result = crate::plugins::link_local(&path)
+                    .map(|p| format!("Vinculado: {}", p.manifest.name));
+                if let Some(ui) = self.plugin_ui.as_mut() {
+                    ui.page = crate::plugins::PluginPage::Plugins;
+                    ui.input.clear();
+                    ui.plugins = crate::plugins::discover();
+                    ui.message = result.unwrap_or_else(|e| e);
+                }
+            }
+        }
+    }
+
+    pub fn poll_plugins(&mut self) -> bool {
+        let result = match self.plugin_rx.as_ref().map(Receiver::try_recv) {
+            Some(Ok(result)) => Some(result),
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Some(Err("falló la descarga del plugin".into()))
+            }
+            _ => None,
+        };
+        let Some(result) = result else { return false };
+        self.plugin_rx = None;
+        if let Some(ui) = self.plugin_ui.as_mut() {
+            ui.loading = false;
+            ui.plugins = crate::plugins::discover();
+            ui.message = result.unwrap_or_else(|e| format!("No se pudo instalar: {e}"));
+        }
+        true
+    }
+
+    fn run_plugin_command(&mut self, command: crate::plugins::PluginCommand) {
+        self.plugin_ui = None;
+        let config = crate::plugins::plugin_dir()
+            .join("config")
+            .join(&command.plugin_id);
+        let state = crate::plugins::plugin_dir()
+            .join("state")
+            .join(&command.plugin_id);
+        if let Err(e) =
+            std::fs::create_dir_all(&config).and_then(|()| std::fs::create_dir_all(&state))
+        {
+            self.notice = format!("No se pudo preparar el espacio del plugin: {e}");
+            return;
+        }
+        let context = serde_json::json!({
+            "workspace": self.tree.root,
+            "plugin_id": command.plugin_id,
+            "entrypoint_id": command.id,
+            "contexts": command.contexts,
+        })
+        .to_string();
+        let env = vec![
+            ("ZK_TERMINAL_PLUGIN_ID".into(), command.plugin_id.clone()),
+            (
+                "ZK_TERMINAL_PLUGIN_ROOT".into(),
+                command.plugin_root.to_string_lossy().into_owned(),
+            ),
+            ("ZK_TERMINAL_PLUGIN_ENTRYPOINT".into(), command.id.clone()),
+            (
+                "ZK_TERMINAL_PLUGIN_CONFIG_DIR".into(),
+                config.to_string_lossy().into_owned(),
+            ),
+            (
+                "ZK_TERMINAL_PLUGIN_STATE_DIR".into(),
+                state.to_string_lossy().into_owned(),
+            ),
+            (
+                "ZK_TERMINAL_WORKSPACE".into(),
+                self.tree.root.to_string_lossy().into_owned(),
+            ),
+            ("ZK_TERMINAL_PLUGIN_CONTEXT_JSON".into(), context),
+        ];
+        let title = format!("{} · {}", command.plugin_name, command.title);
+        match self
+            .terms
+            .spawn_argv(&title, &command.plugin_root, &command.command, &env)
+        {
+            Ok(()) => {
+                self.shown[Panel::Terminal as usize] = true;
+                self.focus(Panel::Terminal);
+            }
+            Err(e) => self.notice = format!("No se pudo ejecutar el plugin: {e}"),
         }
     }
 
@@ -2530,12 +3364,20 @@ impl App {
         let files = crate::finder::list_files(&self.tree.root);
         if !files.is_empty() {
             let pinned = self.recent_files.clone();
-            self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Mention, files, pinned));
+            self.picker = Some(crate::finder::Picker::new(
+                crate::finder::PickKind::Mention,
+                files,
+                pinned,
+            ));
         }
     }
 
     fn open_repo_picker(&mut self) {
-        let mut items: Vec<String> = self.open_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let mut items: Vec<String> = self
+            .open_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         for r in crate::persist::recent_workspaces(&crate::persist::default_db_path(), 60) {
             if !items.contains(&r) {
                 items.push(r);
@@ -2552,10 +3394,18 @@ impl App {
             .map(|p| p.to_string_lossy().into_owned())
             .filter(|p| *p != here)
             .collect();
-        let rest: Vec<String> = items.iter().filter(|i| **i != here && !pinned.contains(i)).cloned().collect();
+        let rest: Vec<String> = items
+            .iter()
+            .filter(|i| **i != here && !pinned.contains(i))
+            .cloned()
+            .collect();
         pinned.extend(rest);
         pinned.push(here);
-        self.picker = Some(crate::finder::Picker::new(crate::finder::PickKind::Repos, items, pinned));
+        self.picker = Some(crate::finder::Picker::new(
+            crate::finder::PickKind::Repos,
+            items,
+            pinned,
+        ));
     }
 
     /// Ruta escrita a mano en Alt+O (empieza por / o ~) que existe como carpeta.
@@ -2572,7 +3422,9 @@ impl App {
     }
 
     fn picker_key(&mut self, key: KeyEvent) {
-        let Some(p) = self.picker.as_mut() else { return };
+        let Some(p) = self.picker.as_mut() else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.picker = None,
@@ -2599,7 +3451,9 @@ impl App {
                         }
                     }
                     crate::finder::PickKind::Commands => {
-                        let cmd = chosen.and_then(|c| COMMANDS.iter().find(|(l, k, _)| command_item(l, k) == c));
+                        let cmd = chosen.and_then(|c| {
+                            COMMANDS.iter().find(|(l, k, _)| command_item(l, k) == c)
+                        });
                         if let Some((_, _, cmd)) = cmd {
                             self.run_command(*cmd);
                         }
@@ -2614,9 +3468,14 @@ impl App {
                     crate::finder::PickKind::Repos => {
                         let target = Self::typed_dir(&query).or_else(|| chosen.map(PathBuf::from));
                         match target {
-                            Some(t) if t == self.tree.root => self.notice = "Ya estás en ese repo".into(),
+                            Some(t) if t == self.tree.root => {
+                                self.notice = "Ya estás en ese repo".into()
+                            }
                             Some(t) => self.switch_to = Some(t),
-                            None => self.notice = "Escribe una ruta (/… o ~/…) o elige un repo de la lista".into(),
+                            None => {
+                                self.notice =
+                                    "Escribe una ruta (/… o ~/…) o elige un repo de la lista".into()
+                            }
                         }
                     }
                 }
@@ -2626,7 +3485,10 @@ impl App {
     }
 
     fn open_project_search(&mut self) {
-        let seed = self.editor.selected_text().filter(|t| !t.contains('\n') && !t.is_empty());
+        let seed = self
+            .editor
+            .selected_text()
+            .filter(|t| !t.contains('\n') && !t.is_empty());
         match (&mut self.psearch, seed) {
             (Some(ps), Some(seed)) if seed.to_lowercase() != ps.query.to_lowercase() => {
                 ps.query = seed;
@@ -2650,7 +3512,9 @@ impl App {
     }
 
     fn psearch_key(&mut self, key: KeyEvent) {
-        let Some(ps) = self.psearch.as_mut() else { return };
+        let Some(ps) = self.psearch.as_mut() else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.psearch_open = false,
@@ -2668,7 +3532,9 @@ impl App {
                     ps.start(&root);
                     return;
                 }
-                let Some(hit) = ps.hits.get(ps.sel).cloned() else { return };
+                let Some(hit) = ps.hits.get(ps.sel).cloned() else {
+                    return;
+                };
                 let qlen = ps.searched.chars().count();
                 self.psearch_open = false;
                 let path = self.tree.root.join(&hit.path);
@@ -2757,6 +3623,7 @@ impl App {
             KeyCode::Char('p') => self.cycle_tab(-1),
             KeyCode::Char('z') => self.toggle_zoom(),
             KeyCode::Char('o') => self.open_repo_picker(),
+            KeyCode::Char('v') => self.start_prompt(PromptKind::Preview),
             KeyCode::Char('f') => self.open_project_search(),
             KeyCode::Char('g') => self.open_git(),
             KeyCode::Char('a') => self.open_parallel(),
@@ -2802,7 +3669,11 @@ impl App {
             KeyCode::Char(',') => self.open_settings(),
             KeyCode::PageUp | KeyCode::PageDown => {
                 let step = (self.pty(target).size.0 / 2).max(1) as isize;
-                let delta = if key.code == KeyCode::PageUp { step } else { -step };
+                let delta = if key.code == KeyCode::PageUp {
+                    step
+                } else {
+                    -step
+                };
                 if let Some(s) = self.pty_mut(target).active_mut() {
                     s.scroll_by(delta);
                 }
@@ -2821,7 +3692,7 @@ impl App {
     }
 
     fn chat_list_key(&mut self, key: KeyEvent) {
-        let n = (self.chats.len() + PRESETS.len()).max(1);
+        let n = (self.chats.len() + 1 + self.open_roots.len()).max(1);
         self.agent_pick = self.agent_pick.min(n - 1);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
@@ -2831,14 +3702,13 @@ impl App {
                 self.agent_pick = (self.agent_pick + 1) % n;
             }
             KeyCode::Enter => self.activate_row(self.agent_pick),
-            KeyCode::Char('p') => self.open_parallel(),
-            KeyCode::Char(c @ '1'..='9') => {
-                let i = c as usize - '1' as usize;
-                if i < PRESETS.len() {
-                    self.agent_pick = self.chats.len() + i;
-                    self.spawn_agent(i);
+            KeyCode::Char('n') => self.open_launcher(),
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(chat) = self.chats.get(self.agent_pick) {
+                    self.request_delete_chat(chat.id);
                 }
             }
+            KeyCode::Char('p') => self.open_parallel(),
             _ => {}
         }
     }
@@ -2847,25 +3717,41 @@ impl App {
         if i < self.chats.len() {
             let id = self.chats[i].id;
             self.enter_chat(id);
-        } else {
-            let preset = i - self.chats.len();
-            if preset < PRESETS.len() {
-                self.spawn_agent(preset);
-            }
+            return;
+        }
+        if i == self.chats.len() {
+            self.open_launcher();
+            return;
+        }
+        let repo = i.saturating_sub(self.chats.len() + 1);
+        if let Some(root) = self.open_roots.get(repo) {
+            self.switch_to = Some(root.clone());
         }
     }
 
     fn chat_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('o') {
-            let agent = self.chats.iter().find(|c| Some(c.id) == self.open_chat)
-                .and_then(|c| PRESETS.iter().find(|p| !p.command.is_empty() && p.command == c.agent));
+            let agent = self
+                .chats
+                .iter()
+                .find(|c| Some(c.id) == self.open_chat)
+                .and_then(|c| {
+                    PRESETS
+                        .iter()
+                        .find(|p| !p.command.is_empty() && p.command == c.agent)
+                });
             if let Some(preset) = agent {
-                match self.terms.spawn(&self.tree.root, Some(preset.name), Some(preset.command)) {
+                match self
+                    .terms
+                    .spawn(&self.tree.root, Some(preset.name), Some(preset.command))
+                {
                     Ok(()) => {
                         self.shown[Panel::Terminal as usize] = true;
                         self.active_panel = Panel::Terminal;
-                        self.notice = "Terminal del agente · completa el acceso y vuelve al chat con Alt+1".into();
+                        self.notice =
+                            "Terminal del agente · completa el acceso y vuelve al chat con Alt+1"
+                                .into();
                     }
                     Err(e) => self.notice = format!("No se pudo abrir el agente: {e}"),
                 }
@@ -2890,7 +3776,13 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.stash_draft();
-                self.open_chat = None;
+                self.chat_tab_active = false;
+                self.focus(Panel::Agents);
+            }
+            KeyCode::Char('w') if ctrl => {
+                if let Some(id) = self.open_chat {
+                    self.request_delete_chat(id);
+                }
             }
             KeyCode::Enter => self.send_chat(),
             KeyCode::Backspace => {
@@ -2901,7 +3793,8 @@ impl App {
                 self.composer.push(c);
                 self.touch_composer();
                 // `@` al inicio de una palabra: elegir un archivo para mencionarlo.
-                let at_word = self.composer.len() == 1 || self.composer[..self.composer.len() - 1].ends_with(char::is_whitespace);
+                let at_word = self.composer.len() == 1
+                    || self.composer[..self.composer.len() - 1].ends_with(char::is_whitespace);
                 if c == '@' && at_word {
                     self.open_mention_picker();
                 }
@@ -2942,12 +3835,6 @@ impl App {
             }
             return;
         };
-        if s.exited() {
-            if key.code == KeyCode::Enter {
-                self.close_tab(panel);
-            }
-            return;
-        }
         if key.modifiers.contains(KeyModifiers::SHIFT) {
             let step = (s.rows / 2).max(1) as isize;
             match key.code {
@@ -2956,6 +3843,28 @@ impl App {
                 _ => {}
             }
         }
+        if s.exited() {
+            if let Some(index) = s.installer {
+                let Some(code) = s.exit_code else { return };
+                match key.code {
+                    KeyCode::Enter => {
+                        self.agents.close_active();
+                        self.show_agent_pty = false;
+                        self.notice.clear();
+                        if code == 0 {
+                            self.spawn_agent(index);
+                        } else {
+                            self.installer = Some(index);
+                        }
+                    }
+                    KeyCode::Esc => self.close_tab(panel),
+                    _ => {}
+                }
+            } else if key.code == KeyCode::Enter {
+                self.close_tab(panel);
+            }
+            return;
+        }
         s.send_key(key);
     }
 
@@ -2963,22 +3872,41 @@ impl App {
     fn tree_base(&self) -> PathBuf {
         match self.tree.entries.get(self.tree.selected) {
             Some(e) if e.is_dir => e.path.clone(),
-            Some(e) => e.path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.tree.root.clone()),
+            Some(e) => e
+                .path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.tree.root.clone()),
             None => self.tree.root.clone(),
         }
     }
 
     fn rel(&self, p: &Path) -> String {
-        p.strip_prefix(&self.tree.root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+        p.strip_prefix(&self.tree.root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
     }
 
     fn start_prompt(&mut self, kind: PromptKind) {
         let base = self.tree_base();
-        let selected = self.tree.entries.get(self.tree.selected).map(|e| e.path.clone());
+        let selected = self
+            .tree
+            .entries
+            .get(self.tree.selected)
+            .map(|e| e.path.clone());
         let (text, target) = match kind {
+            PromptKind::Preview => ("http://localhost:3000".into(), base),
             PromptKind::NewFile | PromptKind::NewDir => {
                 let r = self.rel(&base);
-                (if r.is_empty() { String::new() } else { format!("{r}/") }, base)
+                (
+                    if r.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{r}/")
+                    },
+                    base,
+                )
             }
             PromptKind::Rename | PromptKind::Delete => {
                 let Some(sel) = selected else { return };
@@ -2989,10 +3917,13 @@ impl App {
     }
 
     fn prompt_key(&mut self, key: KeyEvent) {
-        let Some(p) = self.prompt.as_mut() else { return };
+        let Some(p) = self.prompt.as_mut() else {
+            return;
+        };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.prompt = None,
+            KeyCode::Char('u') if ctrl && p.kind != PromptKind::Delete => p.text.clear(),
             KeyCode::Backspace if p.kind != PromptKind::Delete => {
                 p.text.pop();
             }
@@ -3008,6 +3939,18 @@ impl App {
     }
 
     fn run_prompt(&mut self, p: &FilePrompt) -> Result<(), String> {
+        if p.kind == PromptKind::Preview {
+            let url = p.text.trim();
+            if !crate::chat::browser_url(url) {
+                return Err(
+                    "Escribe una URL HTTP o HTTPS válida (ej. http://localhost:3000)".into(),
+                );
+            }
+            crate::chat::open_browser(url)
+                .map_err(|e| format!("No se pudo abrir el navegador: {e}"))?;
+            self.notice = format!("URL abierta en el navegador · {url}");
+            return Ok(());
+        }
         let clean = p.text.trim().trim_start_matches('/');
         let dest = self.tree.root.join(clean);
         if p.kind != PromptKind::Delete
@@ -3048,8 +3991,16 @@ impl App {
                 std::fs::rename(&p.target, &dest).map_err(|e| e.to_string())?;
                 // Las pestañas abiertas siguen al archivo (o a lo que había dentro de la carpeta).
                 let fix = |e: &mut Editor| {
-                    if let Some(rest) = e.path.as_ref().and_then(|ep| ep.strip_prefix(&p.target).ok()) {
-                        e.path = Some(if rest.as_os_str().is_empty() { dest.clone() } else { dest.join(rest) });
+                    if let Some(rest) = e
+                        .path
+                        .as_ref()
+                        .and_then(|ep| ep.strip_prefix(&p.target).ok())
+                    {
+                        e.path = Some(if rest.as_os_str().is_empty() {
+                            dest.clone()
+                        } else {
+                            dest.join(rest)
+                        });
                     }
                 };
                 fix(&mut self.editor);
@@ -3085,6 +4036,7 @@ impl App {
                 self.tree.refresh();
                 self.notice = format!("Borrado {name}");
             }
+            PromptKind::Preview => unreachable!("la vista web se maneja antes de las rutas"),
         }
         Ok(())
     }
@@ -3113,23 +4065,34 @@ impl App {
     }
 
     fn open_file(&mut self, path: PathBuf) {
+        self.chat_tab_active = false;
         if self.editor.path.as_ref() == Some(&path) {
             self.focus(Panel::Editor);
             return;
         }
-        if let Some(rel) = path.strip_prefix(&self.tree.root).ok().map(|r| r.to_string_lossy().replace('\\', "/")) {
+        if let Some(rel) = path
+            .strip_prefix(&self.tree.root)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+        {
             self.recent_files.retain(|r| *r != rel);
             self.recent_files.insert(0, rel);
             self.recent_files.truncate(30);
         }
-        if let Some(prev) = self.editor.path.as_ref().and_then(|p| p.strip_prefix(&self.tree.root).ok()) {
+        if let Some(prev) = self
+            .editor
+            .path
+            .as_ref()
+            .and_then(|p| p.strip_prefix(&self.tree.root).ok())
+        {
             let prev = prev.to_string_lossy().replace('\\', "/");
             if !self.recent_files.contains(&prev) {
-                self.recent_files.insert(1.min(self.recent_files.len()), prev);
+                self.recent_files
+                    .insert(1.min(self.recent_files.len()), prev);
             }
         }
         self.persist_tick(true); // confirma el borrador/estado del archivo actual
-        // ¿Ya está abierto en otra pestaña? Se va a ella.
+                                 // ¿Ya está abierto en otra pestaña? Se va a ella.
         if let Some(i) = self
             .tabs
             .iter()
@@ -3168,9 +4131,87 @@ mod tests {
     }
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("zk-app-{name}-{}", crate::persist::new_session_id()));
+        let d = std::env::temp_dir().join(format!(
+            "zk-app-{name}-{}",
+            crate::persist::new_session_id()
+        ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn web_preview_shortcut_prompts_and_rejects_non_web_urls() {
+        let dir = tmp("web-preview");
+        let mut app = App::new(dir.clone(), None, None, false);
+        app.intro = false;
+
+        app.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT));
+        let prompt = app.prompt.as_ref().unwrap();
+        assert_eq!(prompt.kind, PromptKind::Preview);
+        assert_eq!(prompt.text, "http://localhost:3000");
+
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.prompt.as_ref().unwrap().text, "");
+        app.prompt.as_mut().unwrap().text = "file:///etc/passwd".into();
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.notice.contains("HTTP o HTTPS"));
+        assert!(app.prompt.is_none());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mcp_servers_require_approval_and_changed_config_requires_it_again() {
+        let dir = tmp("mcp-consent");
+        std::fs::create_dir_all(dir.join(".zk")).unwrap();
+        let config_path = crate::mcp::Config::path(&dir);
+        std::fs::write(
+            &config_path,
+            r#"{"mcpServers":{"local":{"command":"/bin/echo","args":["one"],"env":{"TOKEN":"secret"}}}}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(dir.clone(), None, None, false);
+        app.chats.push(StoredChat {
+            id: 77,
+            agent: "test-agent".into(),
+            title: "Prueba".into(),
+            cli_session: None,
+            draft: String::new(),
+            messages: Vec::new(),
+        });
+        app.open_chat = Some(77);
+        app.composer = "revisa el repo".into();
+        app.start_turn(77, "revisa el repo".into(), true);
+
+        let confirmation = app.mcp_confirm.as_ref().unwrap();
+        assert!(confirmation.message.contains("/bin/echo"));
+        assert!(confirmation.message.contains("TOKEN"));
+        assert!(!confirmation.message.contains("secret"));
+        assert!(app.chats[0].messages.is_empty());
+        assert!(app.chat_jobs.is_empty());
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.mcp_confirm.as_ref().unwrap().scroll, 1);
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(app.mcp_confirm.as_ref().unwrap().scroll, 0);
+
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(app.mcp_confirm.is_none());
+        assert_eq!(app.chats[0].messages[0].body, "revisa el repo");
+        assert_eq!(app.chat_jobs.len(), 1);
+
+        std::fs::write(
+            &config_path,
+            r#"{"mcpServers":{"local":{"command":"/bin/echo","args":["two"],"env":{"TOKEN":"secret"}}}}"#,
+        )
+        .unwrap();
+        app.start_turn(77, "otro mensaje".into(), true);
+        assert!(app.mcp_confirm.is_some());
+        app.on_key(key(KeyCode::Char('n')));
+        assert!(app.mcp_confirm.is_none());
+        assert_eq!(app.chat_jobs.len(), 1);
+        assert_eq!(app.chats[0].messages.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -3198,11 +4239,19 @@ mod tests {
 
         let store = Store::open_at(&db, &dir).unwrap();
         let app = App::new(dir.clone(), None, Some(store), true);
-        assert!(app.editor.text().contains("XYZ"), "borrador no recuperado: {:?}", app.editor.text());
+        assert!(
+            app.editor.text().contains("XYZ"),
+            "borrador no recuperado: {:?}",
+            app.editor.text()
+        );
         assert!(app.editor.dirty);
         assert!(!app.is_shown(Panel::Agents));
         assert_eq!(app.terms.sessions.len(), 1);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hola\n", "no debe tocar el archivo");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "hola\n",
+            "no debe tocar el archivo"
+        );
 
         // Con --no-restore empieza limpio.
         let store = Store::open_at(&db, &dir).unwrap();
@@ -3293,7 +4342,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         for c in &app.chats {
-            assert_eq!(c.messages.last().unwrap().body, format!("eco:hola {}", c.id));
+            assert_eq!(
+                c.messages.last().unwrap().body,
+                format!("eco:hola {}", c.id)
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3304,13 +4356,24 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/lib.rs"), "pub fn x() {}").unwrap();
         let mut app = App::new(dir.clone(), None, None, false);
-        app.chats.push(StoredChat { id: 9, agent: "junie".into(), title: "t".into(), cli_session: None, draft: String::new(), messages: vec![] });
+        app.chats.push(StoredChat {
+            id: 9,
+            agent: "junie".into(),
+            title: "t".into(),
+            cli_session: None,
+            draft: String::new(),
+            messages: vec![],
+        });
         app.open_chat = Some(9);
-        app.focus(Panel::Agents);
+        app.chat_tab_active = true;
+        app.focus(Panel::Editor);
         for c in "mira @".chars() {
             app.on_key(key(KeyCode::Char(c)));
         }
-        assert!(matches!(app.picker.as_ref().map(|p| p.kind), Some(crate::finder::PickKind::Mention)));
+        assert!(matches!(
+            app.picker.as_ref().map(|p| p.kind),
+            Some(crate::finder::PickKind::Mention)
+        ));
         for c in "lib".chars() {
             app.on_key(key(KeyCode::Char(c)));
         }
@@ -3331,7 +4394,15 @@ mod tests {
         let base = tmp("paralelo-wt");
         let repo = base.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let run = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        let run = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success())
+        };
         run(&["init", "-q"]);
         run(&["config", "user.name", "P"]);
         run(&["config", "user.email", "p@e.com"]);
@@ -3345,12 +4416,20 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
         let p = app.parallel.as_mut().expect("Alt+A abre la ventana");
         // En el entorno de prueba se marcan dos agentes como instalados.
-        p.agents = vec![("junie", true, true), ("codex", true, true), ("claude", false, false)];
+        p.agents = vec![
+            ("junie", true, true),
+            ("codex", true, true),
+            ("claude", false, false),
+        ];
         for c in "agrega dos".chars() {
             app.on_key(key(KeyCode::Char(c)));
         }
         app.on_key(key(KeyCode::Enter));
-        assert!(app.parallel.is_none(), "{:?}", app.parallel.as_ref().map(|p| p.note.clone()));
+        assert!(
+            app.parallel.is_none(),
+            "{:?}",
+            app.parallel.as_ref().map(|p| p.note.clone())
+        );
         assert_eq!(app.chats.len(), 2);
         let ids: Vec<i64> = app.chats.iter().map(|c| c.id).collect();
         let w: Vec<_> = ids.iter().map(|id| app.worktree_of(*id).unwrap()).collect();
@@ -3362,13 +4441,24 @@ mod tests {
             app.poll_chat();
             assert!(t0.elapsed() < Duration::from_secs(5));
         }
-        assert!(app.chats.iter().all(|c| c.messages.iter().any(|m| m.body == "eco:agrega dos")));
+        assert!(app
+            .chats
+            .iter()
+            .all(|c| c.messages.iter().any(|m| m.body == "eco:agrega dos")));
 
         // El «agente 1» cambió su copia; el repo sigue igual hasta traerlo.
         std::fs::write(w[0].dir.join("a.txt"), "uno\ndos\n").unwrap();
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "uno\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "uno\n"
+        );
         app.bring_worktree(ids[0]);
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "uno\ndos\n", "{}", app.notice);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "uno\ndos\n",
+            "{}",
+            app.notice
+        );
 
         // Cerrar el chat borra su copia.
         app.close_chat(ids[1]);
@@ -3387,15 +4477,28 @@ mod tests {
             title: "galería".into(),
             cli_session: None,
             draft: String::new(),
-            messages: vec![crate::persist::StoredMsg { role: "user".into(), body: "arregla la galería".into() }],
+            messages: vec![crate::persist::StoredMsg {
+                role: "user".into(),
+                body: "arregla la galería".into(),
+            }],
         });
         app.open_chat = Some(5);
-        app.focus(Panel::Agents);
+        app.chat_tab_active = true;
+        app.focus(Panel::Editor);
         assert!(app.unanswered(5));
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 20)).unwrap();
         t.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
-        let screen: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        assert!(screen.contains("Esta respuesta no") && screen.contains("Ctrl+R"), "{screen}");
+        let screen: String = t
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            screen.contains("Esta respuesta no") && screen.contains("Ctrl+R"),
+            "{screen}"
+        );
 
         app.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
         assert!(app.chat_busy());
@@ -3404,7 +4507,11 @@ mod tests {
             app.poll_chat();
             assert!(t0.elapsed() < Duration::from_secs(5));
         }
-        let roles: Vec<&str> = app.chats[0].messages.iter().map(|m| m.role.as_str()).collect();
+        let roles: Vec<&str> = app.chats[0]
+            .messages
+            .iter()
+            .map(|m| m.role.as_str())
+            .collect();
         assert_eq!(roles, vec!["user", "assistant"], "sin duplicar el mensaje");
         assert_eq!(app.chats[0].messages[1].body, "eco:arregla la galería");
         assert!(!app.unanswered(5));
@@ -3434,7 +4541,7 @@ mod tests {
     }
 
     #[test]
-    fn f7_opens_the_chat_menu_and_arrows_move_it() {
+    fn f7_opens_the_agent_picker_and_sidebar_selects_new_agent() {
         let dir = tmp("chats");
         let mut app = App::new(dir.clone(), None, None, false);
         app.on_key(key(KeyCode::F(7)));
@@ -3448,14 +4555,53 @@ mod tests {
         app.agent_pick = 0;
         app.focus(Panel::Agents);
         app.on_key(key(KeyCode::Down));
-        app.on_key(key(KeyCode::Down));
-        assert_eq!(app.agent_pick, 2);
-        app.on_key(key(KeyCode::Up));
-        assert_eq!(app.agent_pick, 1);
+        assert_eq!(
+            app.agent_pick, 0,
+            "la fila de Nuevo agente es la única fila"
+        );
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.launcher.is_some());
+        for character in "nemotron".chars() {
+            app.on_key(key(KeyCode::Char(character)));
+        }
+        let choices = app.agent_choices();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].id, PRESETS.len());
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.chats[0].agent, "local:nemotron");
+        assert!(crate::local_model::Config::path(&dir).is_file());
 
         app.add_zone(4, 3, 8, 1, ZoneKind::NewAgent);
         app.on_click(5, 3);
         assert!(app.launcher.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn deleting_a_conversation_requires_confirmation() {
+        let dir = tmp("delete-chat");
+        let mut app = App::new(dir.clone(), None, None, false);
+        app.chats.push(StoredChat {
+            id: 21,
+            agent: "codex".into(),
+            title: "conversación de prueba".into(),
+            cli_session: None,
+            draft: String::new(),
+            messages: Vec::new(),
+        });
+        app.open_chat = Some(21);
+        app.chat_tab_active = true;
+        app.focus(Panel::Editor);
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert!(app.confirming());
+        app.on_key(key(KeyCode::Char('n')));
+        assert_eq!(app.chats.len(), 1);
+        assert!(app.chat_delete_confirm.is_none());
+
+        app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(app.chats.is_empty());
+        assert_eq!(app.notice, "Conversación eliminada");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

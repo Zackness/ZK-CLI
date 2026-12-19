@@ -7,8 +7,21 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 const SKIP_DIRS: &[&str] = &[
-    ".git", "node_modules", "target", ".next", "dist", "build", ".venv", "venv",
-    "__pycache__", ".zk", ".gradle", ".dart_tool", "Pods", ".idea", ".cache",
+    ".git",
+    "node_modules",
+    "target",
+    ".next",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".zk",
+    ".gradle",
+    ".dart_tool",
+    "Pods",
+    ".idea",
+    ".cache",
 ];
 const MAX_FILES: usize = 60_000;
 
@@ -17,7 +30,15 @@ pub fn list_files(root: &Path) -> Vec<String> {
     let git = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["-c", "core.quotePath=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
@@ -39,7 +60,9 @@ pub fn list_files(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Ok(ft) = e.file_type() else { continue };
@@ -66,7 +89,11 @@ pub fn list_files(root: &Path) -> Vec<String> {
 /// Las letras deben aparecer en orden; suma por letras seguidas, por inicio de
 /// palabra o de carpeta y por coincidir dentro del nombre del archivo.
 pub fn score(query: &str, text: &str) -> Option<i64> {
-    let q: Vec<char> = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    let q: Vec<char> = query
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     if q.is_empty() {
         return Some(0);
     }
@@ -74,9 +101,15 @@ pub fn score(query: &str, text: &str) -> Option<i64> {
     let lower: Vec<char> = text.to_lowercase().chars().collect();
     if lower.len() != t.len() {
         // Mayúsculas que cambian de largo al pasar a minúsculas: comparación simple.
-        return text.to_lowercase().contains(&query.to_lowercase()).then_some(1);
+        return text
+            .to_lowercase()
+            .contains(&query.to_lowercase())
+            .then_some(1);
     }
-    let base_start = text.rfind('/').map(|i| text[..=i].chars().count()).unwrap_or(0);
+    let base_start = text
+        .rfind('/')
+        .map(|i| text[..=i].chars().count())
+        .unwrap_or(0);
     let mut score = 0i64;
     let mut qi = 0;
     let mut prev: Option<usize> = None;
@@ -202,7 +235,14 @@ pub struct Picker {
 
 impl Picker {
     pub fn new(kind: PickKind, items: Vec<String>, pinned: Vec<String>) -> Self {
-        let mut p = Self { kind, query: String::new(), items, pinned, hits: vec![], sel: 0 };
+        let mut p = Self {
+            kind,
+            query: String::new(),
+            items,
+            pinned,
+            hits: vec![],
+            sel: 0,
+        };
         p.refresh();
         p
     }

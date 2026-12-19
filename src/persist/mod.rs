@@ -51,7 +51,9 @@ pub fn data_dir() -> PathBuf {
     if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
         return PathBuf::from(x).join("zk-terminal");
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     home.join(".local/share/zk-terminal")
 }
 
@@ -123,9 +125,21 @@ enum Msg {
         session: Option<String>,
         draft: String,
     },
-    ChatMessage { id: i64, role: String, body: String },
-    ChatMessageReplace { id: i64, role: String, old: String, new: String },
-    ChatDraft { id: i64, text: String },
+    ChatMessage {
+        id: i64,
+        role: String,
+        body: String,
+    },
+    ChatMessageReplace {
+        id: i64,
+        role: String,
+        old: String,
+        new: String,
+    },
+    ChatDraft {
+        id: i64,
+        text: String,
+    },
     ChatClose(i64),
     Flush(Sender<()>),
 }
@@ -290,7 +304,11 @@ impl Store {
         )
         .map_err(|e| err(&e))?;
         let ws: i64 = conn
-            .query_row("SELECT id FROM workspaces WHERE root = ?1", params![root_s], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM workspaces WHERE root = ?1",
+                params![root_s],
+                |r| r.get(0),
+            )
             .map_err(|e| err(&e))?;
 
         prune(&conn);
@@ -316,7 +334,15 @@ impl Store {
         let _ = self.tx.send(Msg::State(key.into(), value.into()));
     }
 
-    pub fn session_open(&self, id: i64, kind: &str, title: &str, cwd: &str, command: &str, ord: usize) {
+    pub fn session_open(
+        &self,
+        id: i64,
+        kind: &str,
+        title: &str,
+        cwd: &str,
+        command: &str,
+        ord: usize,
+    ) {
         let _ = self.tx.send(Msg::SessionOpen {
             id,
             kind: kind.into(),
@@ -352,7 +378,14 @@ impl Store {
         let _ = self.tx.send(Msg::Composer(session, text.into()));
     }
 
-    pub fn upsert_chat(&self, id: i64, agent: &str, title: &str, session: Option<&str>, draft: &str) {
+    pub fn upsert_chat(
+        &self,
+        id: i64,
+        agent: &str,
+        title: &str,
+        session: Option<&str>,
+        draft: &str,
+    ) {
         let _ = self.tx.send(Msg::ChatUpsert {
             id,
             agent: agent.into(),
@@ -382,7 +415,10 @@ impl Store {
     }
 
     pub fn chat_draft(&self, id: i64, text: &str) {
-        let _ = self.tx.send(Msg::ChatDraft { id, text: text.into() });
+        let _ = self.tx.send(Msg::ChatDraft {
+            id,
+            text: text.into(),
+        });
     }
 
     pub fn chat_close(&self, id: i64) {
@@ -408,7 +444,9 @@ impl Store {
     pub fn state(&self) -> HashMap<String, String> {
         self.read(|c| {
             let mut st = c.prepare("SELECT key, value FROM state WHERE ws = ?1")?;
-            let rows = st.query_map(params![self.ws], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows = st.query_map(params![self.ws], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
             rows.collect()
         })
         .unwrap_or_default()
@@ -480,12 +518,14 @@ impl Store {
             drop(st);
             let mut chats = Vec::new();
             for (id, agent, title, cli_session, draft) in headers {
-                let mut ms = c.prepare(
-                    "SELECT role, body FROM messages WHERE chat = ?1 ORDER BY id",
-                )?;
+                let mut ms =
+                    c.prepare("SELECT role, body FROM messages WHERE chat = ?1 ORDER BY id")?;
                 let messages = ms
                     .query_map(params![id], |r| {
-                        Ok(StoredMsg { role: r.get(0)?, body: r.get(1)? })
+                        Ok(StoredMsg {
+                            role: r.get(0)?,
+                            body: r.get(1)?,
+                        })
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 chats.push(StoredChat {
@@ -570,7 +610,10 @@ fn apply(c: &Connection, ws: i64, m: Msg, acks: &mut Vec<Sender<()>>) -> rusqlit
             )?;
         }
         Msg::SessionClose(id) => {
-            c.execute("UPDATE sessions SET closed = ?2 WHERE id = ?1", params![id, now_secs()])?;
+            c.execute(
+                "UPDATE sessions SET closed = ?2 WHERE id = ?1",
+                params![id, now_secs()],
+            )?;
         }
         Msg::Input(id, text) => {
             c.execute(
@@ -593,7 +636,10 @@ fn apply(c: &Connection, ws: i64, m: Msg, acks: &mut Vec<Sender<()>>) -> rusqlit
             )?;
         }
         Msg::DraftDelete(path) => {
-            c.execute("DELETE FROM drafts WHERE ws = ?1 AND path = ?2", params![ws, path])?;
+            c.execute(
+                "DELETE FROM drafts WHERE ws = ?1 AND path = ?2",
+                params![ws, path],
+            )?;
         }
         Msg::Composer(session, text) => {
             if text.is_empty() {
@@ -606,7 +652,13 @@ fn apply(c: &Connection, ws: i64, m: Msg, acks: &mut Vec<Sender<()>>) -> rusqlit
                 )?;
             }
         }
-        Msg::ChatUpsert { id, agent, title, session, draft } => {
+        Msg::ChatUpsert {
+            id,
+            agent,
+            title,
+            session,
+            draft,
+        } => {
             c.execute(
                 "INSERT INTO chats(id, ws, agent, title, cli_session, draft, updated)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -638,7 +690,10 @@ fn apply(c: &Connection, ws: i64, m: Msg, acks: &mut Vec<Sender<()>>) -> rusqlit
         }
         Msg::ChatClose(id) => {
             c.execute("DELETE FROM messages WHERE chat = ?1", params![id])?;
-            c.execute("DELETE FROM chats WHERE id = ?1 AND ws = ?2", params![id, ws])?;
+            c.execute(
+                "DELETE FROM chats WHERE id = ?1 AND ws = ?2",
+                params![id, ws],
+            )?;
         }
         Msg::Flush(a) => acks.push(a),
     }
@@ -648,8 +703,11 @@ fn apply(c: &Connection, ws: i64, m: Msg, acks: &mut Vec<Sender<()>>) -> rusqlit
 /// Historial de lo escrito (más reciente primero), opcionalmente filtrado por texto.
 /// Carpetas abiertas antes, de la más reciente a la más antigua (solo las que existen).
 pub fn recent_workspaces(db: &Path, limit: usize) -> Vec<String> {
-    let Ok(conn) = Connection::open(db) else { return vec![] };
-    let Ok(mut st) = conn.prepare("SELECT root FROM workspaces ORDER BY last_used DESC LIMIT ?1") else {
+    let Ok(conn) = Connection::open(db) else {
+        return vec![];
+    };
+    let Ok(mut st) = conn.prepare("SELECT root FROM workspaces ORDER BY last_used DESC LIMIT ?1")
+    else {
         return vec![];
     };
     let rows = st.query_map(params![limit as i64 * 2], |r| r.get::<_, String>(0));
@@ -683,7 +741,8 @@ pub fn history(db: &Path, query: Option<&str>, limit: usize) -> Result<Vec<Histo
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// Fecha UTC `YYYY-MM-DD HH:MM` a partir de segundos Unix (sin dependencias externas).
@@ -701,7 +760,11 @@ pub fn format_ts(secs: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, (rem % 3600) / 60)
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
 }
 
 #[cfg(test)]
@@ -709,7 +772,11 @@ mod tests {
     use super::*;
 
     fn tmp_db(name: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("zk-store-{name}-{}-{}", std::process::id(), new_session_id()));
+        let dir = std::env::temp_dir().join(format!(
+            "zk-store-{name}-{}-{}",
+            std::process::id(),
+            new_session_id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         (dir.join("zk.db"), dir)
     }
@@ -732,7 +799,10 @@ mod tests {
         assert!(updated > 0);
         s.composer(10, "pregunta a medias");
         s.flush();
-        assert_eq!(again.load_composer(10).as_deref(), Some("pregunta a medias"));
+        assert_eq!(
+            again.load_composer(10).as_deref(),
+            Some("pregunta a medias")
+        );
         again.composer(10, "");
         again.flush();
         assert!(again.load_composer(10).is_none());
@@ -819,7 +889,11 @@ mod tests {
         let chats = again.load_chats();
         assert_eq!(chats[0].cli_session.as_deref(), Some("sess-1"));
         assert!(chats[0].draft.is_empty());
-        assert_eq!(chats[0].messages.len(), 2, "el upsert no duplica los mensajes");
+        assert_eq!(
+            chats[0].messages.len(),
+            2,
+            "el upsert no duplica los mensajes"
+        );
 
         again.chat_close(7);
         again.flush();

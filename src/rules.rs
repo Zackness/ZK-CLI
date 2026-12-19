@@ -7,7 +7,8 @@ use std::path::Path;
 
 pub const FILE: &str = "ZK.md";
 const MAX: usize = 20_000;
-pub const MARK: &str = "<!-- Generado por zk-terminal desde ZK.md. Edita ZK.md, no este archivo. -->";
+pub const MARK: &str =
+    "<!-- Generado por zk-terminal desde ZK.md. Edita ZK.md, no este archivo. -->";
 const AGENT_FILES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"];
 
 pub const TEMPLATE: &str = "# Reglas del proyecto
@@ -54,7 +55,12 @@ pub fn sync(root: &Path) -> Result<(Vec<&'static str>, Vec<&'static str>), Strin
         let path = root.join(name);
         let ours = match std::fs::read_to_string(&path) {
             Err(_) => true,
-            Ok(old) => old.contains(MARK) || old.trim_start().starts_with("# zk-terminal\n\nAntes de explorar el repositorio"),
+            Ok(old) => {
+                old.contains(MARK)
+                    || old
+                        .trim_start()
+                        .starts_with("# zk-terminal\n\nAntes de explorar el repositorio")
+            }
         };
         if ours {
             std::fs::write(&path, &body).map_err(|e| format!("{name}: {e}"))?;
@@ -84,15 +90,23 @@ mod tests {
 
         // CLAUDE.md propio se respeta; AGENTS.md automático y GEMINI.md ausente se escriben.
         std::fs::write(d.join("CLAUDE.md"), "Mis reglas a mano").unwrap();
-        std::fs::write(d.join("AGENTS.md"), "# zk-terminal\n\nAntes de explorar el repositorio, lee x").unwrap();
+        std::fs::write(
+            d.join("AGENTS.md"),
+            "# zk-terminal\n\nAntes de explorar el repositorio, lee x",
+        )
+        .unwrap();
         let (wrote, kept) = sync(&d).unwrap();
         assert_eq!(wrote, vec!["AGENTS.md", "GEMINI.md"]);
         assert_eq!(kept, vec!["CLAUDE.md"]);
-        assert!(std::fs::read_to_string(d.join("GEMINI.md")).unwrap().contains("Usa español."));
+        assert!(std::fs::read_to_string(d.join("GEMINI.md"))
+            .unwrap()
+            .contains("Usa español."));
         // Una segunda sincronización vuelve a escribir los generados.
         std::fs::write(d.join(FILE), "Usa inglés.\n").unwrap();
         assert_eq!(sync(&d).unwrap().0, vec!["AGENTS.md", "GEMINI.md"]);
-        assert!(std::fs::read_to_string(d.join("AGENTS.md")).unwrap().contains("Usa inglés."));
+        assert!(std::fs::read_to_string(d.join("AGENTS.md"))
+            .unwrap()
+            .contains("Usa inglés."));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

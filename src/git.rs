@@ -21,8 +21,15 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         Ok(out.stdout)
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
-        let msg = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("error de git");
-        Err(msg.trim().trim_start_matches("fatal: ").trim_start_matches("error: ").to_owned())
+        let msg = err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("error de git");
+        Err(msg
+            .trim()
+            .trim_start_matches("fatal: ")
+            .trim_start_matches("error: ")
+            .to_owned())
     }
 }
 
@@ -38,7 +45,9 @@ pub fn is_repo(root: &Path) -> bool {
 
 /// Rama actual (o el commit corto si no hay rama).
 pub fn branch(root: &Path) -> Option<String> {
-    let b = git_text(root, &["symbolic-ref", "--short", "-q", "HEAD"]).ok().filter(|s| !s.is_empty());
+    let b = git_text(root, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .filter(|s| !s.is_empty());
     b.or_else(|| git_text(root, &["rev-parse", "--short", "HEAD"]).ok())
 }
 
@@ -76,11 +85,22 @@ impl Entry {
 
 /// Raíz del repo de git (puede ser una carpeta por encima de la abierta).
 pub fn toplevel(root: &Path) -> Option<PathBuf> {
-    git_text(root, &["rev-parse", "--show-toplevel"]).ok().map(PathBuf::from)
+    git_text(root, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(PathBuf::from)
 }
 
 pub fn status(top: &Path) -> Result<Vec<Entry>, String> {
-    let out = git(top, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"])?;
+    let out = git(
+        top,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
+    )?;
     let mut v: Vec<Entry> = out
         .split(|b| *b == 0)
         .filter(|r| r.len() > 3)
@@ -101,7 +121,16 @@ pub fn diff(top: &Path, e: &Entry, staged: bool) -> Result<FileDiff, String> {
         let out = Command::new("git")
             .arg("-C")
             .arg(top)
-            .args(["-c", "core.quotePath=false", "diff", "--no-color", "--no-index", "--", "/dev/null", &e.path])
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-color",
+                "--no-index",
+                "--",
+                "/dev/null",
+                &e.path,
+            ])
             .stdin(Stdio::null())
             .output()
             .map_err(|e| e.to_string())?;
@@ -217,7 +246,9 @@ impl GitPanel {
         } else if !self.show_staged && !e.unstaged() {
             self.show_staged = true;
         }
-        self.diff = diff(&self.top, &e, self.show_staged).map_err(|err| self.note = err).ok();
+        self.diff = diff(&self.top, &e, self.show_staged)
+            .map_err(|err| self.note = err)
+            .ok();
     }
 
     pub fn move_sel(&mut self, d: isize) {
@@ -239,10 +270,22 @@ impl GitPanel {
 
     /// Espacio / s: prepara el archivo; si ya está todo preparado, lo saca.
     pub fn toggle_stage(&mut self) {
-        let Some(e) = self.current().cloned() else { return };
-        let r = if e.unstaged() { stage(&self.top, &e.path) } else { unstage(&self.top, &e.path) };
+        let Some(e) = self.current().cloned() else {
+            return;
+        };
+        let r = if e.unstaged() {
+            stage(&self.top, &e.path)
+        } else {
+            unstage(&self.top, &e.path)
+        };
         match r {
-            Ok(()) => self.note = if e.unstaged() { format!("Preparado {}", e.path) } else { format!("Sacado {}", e.path) },
+            Ok(()) => {
+                self.note = if e.unstaged() {
+                    format!("Preparado {}", e.path)
+                } else {
+                    format!("Sacado {}", e.path)
+                }
+            }
             Err(err) => self.note = err,
         }
         self.refresh();
@@ -258,7 +301,9 @@ impl GitPanel {
 
     /// Primera pulsación pide confirmar; la segunda descarta.
     pub fn discard(&mut self) {
-        let Some(e) = self.current().cloned() else { return };
+        let Some(e) = self.current().cloned() else {
+            return;
+        };
         if !e.unstaged() {
             self.note = "No hay cambios sin preparar que descartar (u lo saca del commit)".into();
             return;
@@ -314,7 +359,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let run = |args: &[&str]| {
-            assert!(Command::new("git").arg("-C").arg(&d).args(args).status().unwrap().success());
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&d)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
         };
         run(&["init", "-q", "-b", "main"]);
         run(&["config", "user.name", "Prueba"]);
@@ -332,7 +383,11 @@ mod tests {
         std::fs::write(d.join("nuevo.md"), "hola\n").unwrap();
         let mut p = GitPanel::open(&d).unwrap();
         assert_eq!(p.branch, "main");
-        let letters: Vec<_> = p.entries.iter().map(|e| (e.path.as_str(), e.letter())).collect();
+        let letters: Vec<_> = p
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.letter()))
+            .collect();
         assert_eq!(letters, vec![("a.txt", 'M'), ("nuevo.md", 'U')]);
         assert!(p.diff.as_ref().unwrap().hunks[0].contains("+dos"));
 
@@ -365,7 +420,12 @@ mod tests {
         let d = std::env::temp_dir().join(format!("zk-git-unborn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        Command::new("git").arg("-C").arg(&d).args(["init", "-q"]).status().unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&d)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
         std::fs::write(d.join("x.txt"), "x\n").unwrap();
         stage(&d, "x.txt").unwrap();
         assert!(status(&d).unwrap()[0].staged());

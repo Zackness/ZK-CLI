@@ -1,13 +1,12 @@
 //! Turnos de chat con eventos y respuestas de permisos por el canal del agente.
 mod protocol;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
-use crate::agents::resolve_bin;
 use protocol::{Engine, Mode};
 use serde_json::Value;
 
@@ -29,7 +28,11 @@ impl Usage {
     }
     pub fn from_body(body: &str) -> Option<Self> {
         let v: Value = serde_json::from_str(body).ok()?;
-        Some(Self { input: v["input"].as_u64()?, output: v["output"].as_u64().unwrap_or(0), cost: v["cost"].as_f64() })
+        Some(Self {
+            input: v["input"].as_u64()?,
+            output: v["output"].as_u64().unwrap_or(0),
+            cost: v["cost"].as_f64(),
+        })
     }
     /// «12,3 k tokens · $0.04» (el costo solo si se informó).
     pub fn label(&self) -> String {
@@ -50,14 +53,16 @@ impl Usage {
 
 /// Suma del uso de todos los turnos de un chat (mensajes de rol `usage`).
 pub fn total_usage<'a>(bodies: impl Iterator<Item = &'a str>) -> Usage {
-    bodies.filter_map(Usage::from_body).fold(Usage::default(), |a, u| Usage {
-        input: a.input + u.input,
-        output: a.output + u.output,
-        cost: match (a.cost, u.cost) {
-            (None, None) => None,
-            (x, y) => Some(x.unwrap_or(0.0) + y.unwrap_or(0.0)),
-        },
-    })
+    bodies
+        .filter_map(Usage::from_body)
+        .fold(Usage::default(), |a, u| Usage {
+            input: a.input + u.input,
+            output: a.output + u.output,
+            cost: match (a.cost, u.cost) {
+                (None, None) => None,
+                (x, y) => Some(x.unwrap_or(0.0) + y.unwrap_or(0.0)),
+            },
+        })
 }
 
 pub struct TurnResult {
@@ -76,7 +81,11 @@ pub fn fill_text(v: &Value, text: &str) -> Value {
     match v {
         Value::String(s) if s == TEXT_SLOT => Value::String(text.to_owned()),
         Value::Array(a) => Value::Array(a.iter().map(|x| fill_text(x, text)).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), fill_text(x, text))).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, x)| (k.clone(), fill_text(x, text)))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -111,6 +120,8 @@ impl Question {
 pub enum Event {
     Delta(String),
     Status(String),
+    Output(Vec<u8>),
+    Snapshot(String),
     Access(String),
     Question(Question),
     Resolved(Value),
@@ -118,26 +129,32 @@ pub enum Event {
 }
 pub enum Wire {
     Line(String),
-    Diagnostic(String),
+    Diagnostic(Vec<u8>),
+    StderrEnd,
     End,
     Reply(Value),
     Cancel,
 }
 
-fn browser_url(url: &str) -> bool {
+pub(crate) fn browser_url(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
     else {
         return false;
     };
-    !rest.is_empty()
-        && !rest.starts_with('/')
+    let authority = rest
+        .split(|c| matches!(c, '/' | '?' | '#'))
+        .next()
+        .unwrap_or("");
+    !authority.is_empty()
+        && !authority.starts_with(':')
         && !url
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\')
 }
-fn open_browser(url: &str) -> std::io::Result<()> {
+
+pub(crate) fn open_browser(url: &str) -> std::io::Result<()> {
     let (app, args): (&str, &[&str]) =
         if cfg!(windows) || std::env::var_os("WSL_DISTRO_NAME").is_some() {
             ("rundll32.exe", &["url.dll,FileProtocolHandler"])
@@ -158,10 +175,12 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     });
     Ok(())
 }
+
 pub struct Running {
     pub chat_id: i64,
     pub text: String,
     pub status: String,
+    terminal: vt100::Parser,
     pub access: Vec<String>,
     pub questions: VecDeque<Question>,
     tx: Sender<Wire>,
@@ -175,12 +194,37 @@ pub enum Poll {
 }
 
 impl Running {
+    /// La salida del proceso es transitoria y se limita a las últimas filas.
+    pub fn output(&self) -> String {
+        self.terminal.screen().contents()
+    }
+
+    fn append_output(&mut self, bytes: &[u8]) {
+        // Las tuberías usan LF. El emulador, como un PTY, requiere CRLF.
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            if let Some(line) = part.strip_suffix(b"\n") {
+                self.terminal.process(line);
+                self.terminal.process(b"\r\n");
+            } else {
+                self.terminal.process(part);
+            }
+        }
+    }
+
     pub fn poll(&mut self) -> Poll {
         let mut changed = false;
         for _ in 0..256 {
             match self.rx.try_recv() {
-                Ok(Event::Delta(s)) => self.text.push_str(&s),
+                Ok(Event::Delta(s)) => {
+                    self.status.clear();
+                    self.text.push_str(&s);
+                }
                 Ok(Event::Status(s)) => self.status = s,
+                Ok(Event::Output(bytes)) => self.append_output(&bytes),
+                Ok(Event::Snapshot(text)) => {
+                    self.terminal = vt100::Parser::new(8, 160, 0);
+                    self.append_output(text.as_bytes());
+                }
                 Ok(Event::Access(s)) => self.access.push(s),
                 Ok(Event::Question(q)) => self.questions.push_back(q),
                 Ok(Event::Resolved(id)) => self.questions.retain(|q| q.id != id),
@@ -197,13 +241,28 @@ impl Running {
         }
     }
     pub fn choose(&mut self, index: usize) -> bool {
+        self.choose_with(index, open_browser)
+    }
+    fn choose_with(
+        &mut self,
+        index: usize,
+        open: impl FnOnce(&str) -> std::io::Result<()>,
+    ) -> bool {
         let Some(choice) = self.questions.front().and_then(|q| q.choices.get(index)) else {
             return false;
         };
         if let Some(url) = &choice.open_url {
-            if let Err(e) = open_browser(url) {
-                self.status=format!("No se pudo abrir el navegador: {e}. Abre el enlace mostrado y elige «Ya abrí el enlace».");
-                return false;
+            match open(url) {
+                Ok(()) => {
+                    self.status =
+                        "Navegador abierto. Completa la autorización y luego elige «Ya lo abrí»."
+                            .into();
+                    return true;
+                }
+                Err(e) => {
+                    self.status = format!("No se pudo abrir el navegador: {e}. Abre el enlace mostrado y elige «Ya lo abrí».");
+                    return false;
+                }
             }
         }
         let event = if choice.response.is_null() {
@@ -218,15 +277,26 @@ impl Running {
         true
     }
 
-    /// Turno falso para tests de interfaz.
-    #[cfg(test)]
-    pub fn for_test(chat_id: i64, tx: Sender<Wire>, rx: Receiver<Event>) -> Self {
-        Self { chat_id, text: String::new(), status: String::new(), access: vec![], questions: VecDeque::new(), tx, rx }
+    pub(crate) fn new(chat_id: i64, tx: Sender<Wire>, rx: Receiver<Event>) -> Self {
+        Self {
+            chat_id,
+            text: String::new(),
+            status: String::new(),
+            terminal: vt100::Parser::new(8, 160, 0),
+            access: Vec::new(),
+            questions: VecDeque::new(),
+            tx,
+            rx,
+        }
     }
 
     /// Responde la pregunta con texto libre (si la pregunta lo admite).
     pub fn answer_text(&mut self, text: &str) -> bool {
-        let Some(choice) = self.questions.front().and_then(|q| q.choices.iter().find(|c| c.text)) else {
+        let Some(choice) = self
+            .questions
+            .front()
+            .and_then(|q| q.choices.iter().find(|c| c.text))
+        else {
             return false;
         };
         let reply = fill_text(&choice.response, text);
@@ -253,20 +323,29 @@ pub fn start(
     prompt: String,
     session: Option<String>,
     shadow: Option<crate::checkpoint::Shadow>,
+    mcp_servers: Vec<Value>,
+    mcp_config: Option<PathBuf>,
+    codex_mcp_args: Vec<String>,
+    local_config: Option<crate::local_model::Config>,
 ) -> Running {
     let (tx, rx) = mpsc::channel();
     let (input, wire) = mpsc::channel();
     let reader = input.clone();
     let agent = agent.to_owned();
+    if shadow.is_some() {
+        let _ = tx.send(Event::Status("Preparando punto de restauración…".into()));
+    }
     thread::spawn(move || {
         // Foto antes del turno: permite revisar y deshacer lo que haga el agente.
-        let before = shadow.as_ref().and_then(|s| match s.snapshot("antes del turno") {
-            Ok(c) => Some(c),
-            Err(e) => {
-                let _ = tx.send(Event::Status(format!("Sin punto de restauración: {e}")));
-                None
-            }
-        });
+        let before = shadow
+            .as_ref()
+            .and_then(|s| match s.snapshot("antes del turno") {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    let _ = tx.send(Event::Status(format!("Sin punto de restauración: {e}")));
+                    None
+                }
+            });
         let mut r = if cfg!(test) && std::env::var_os("ZK_CHAT_LIVE").is_none() {
             TurnResult {
                 text: format!("eco:{prompt}"),
@@ -275,10 +354,59 @@ pub fn start(
                 checkpoint: None,
                 usage: Usage::default(),
             }
+        } else if let Some(model) = agent.strip_prefix("local:") {
+            let _ = tx.send(Event::Status(format!("Consultando modelo local {model}…")));
+            match local_config {
+                Some(config) => match config.complete(model, &prompt) {
+                    Ok(text) => {
+                        let _ = tx.send(Event::Delta(text.clone()));
+                        TurnResult {
+                            text,
+                            session,
+                            failed: false,
+                            checkpoint: None,
+                            usage: Usage::default(),
+                        }
+                    }
+                    Err(error) => TurnResult {
+                        text: error,
+                        session,
+                        failed: true,
+                        checkpoint: None,
+                        usage: Usage::default(),
+                    },
+                },
+                None => TurnResult {
+                    text: "No se pudo cargar la configuración del modelo local".into(),
+                    session,
+                    failed: true,
+                    checkpoint: None,
+                    usage: Usage::default(),
+                },
+            }
         } else if let Some(mode) = Mode::for_agent(&agent) {
-            let mut cmd = Command::new(resolve_bin(&agent));
+            let _ = tx.send(Event::Status(format!("Iniciando {agent}…")));
+            let mut cmd = crate::agents::command(&agent);
+            if mode == Mode::Claude {
+                if let Some(path) = mcp_config.as_ref().filter(|_| !mcp_servers.is_empty()) {
+                    cmd.arg("--mcp-config").arg(path);
+                }
+            }
+            if mode == Mode::Codex && !mcp_servers.is_empty() {
+                cmd.args(codex_mcp_args);
+            }
             cmd.args(mode.args(session.as_deref()));
-            execute(cmd, mode, &cwd, &prompt, session, &tx, reader, wire)
+            execute(
+                cmd,
+                mode,
+                &cwd,
+                &prompt,
+                session,
+                mcp_servers,
+                &tx,
+                reader,
+                wire,
+            )
         } else {
             TurnResult {
                 text: format!("Agente de chat desconocido: {agent}"),
@@ -289,6 +417,7 @@ pub fn start(
             }
         };
         if let (Some(s), Some(b)) = (&shadow, before) {
+            let _ = tx.send(Event::Status("Revisando cambios en el proyecto…".into()));
             if let Ok(a) = s.snapshot("después del turno") {
                 if !s.same(&b, &a) {
                     r.checkpoint = Some((b, a));
@@ -297,15 +426,7 @@ pub fn start(
         }
         let _ = tx.send(Event::Done(r));
     });
-    Running {
-        chat_id,
-        text: String::new(),
-        status: String::new(),
-        access: Vec::new(),
-        questions: VecDeque::new(),
-        tx: input,
-        rx,
-    }
+    Running::new(chat_id, input, rx)
 }
 
 fn stop(child: &mut Child) {
@@ -317,12 +438,63 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Los protocolos envían un objeto JSON por línea. El texto de terminal
+/// fuera del protocolo se muestra en cuanto llega, incluso sin salto de línea.
+fn read_agent_stdout(mut stdout: impl Read, out: Sender<Wire>) {
+    let mut buf = [0u8; 8192];
+    let mut json = Vec::new();
+    let mut plain = false;
+    loop {
+        let n = match stdout.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for part in buf[..n].split_inclusive(|b| *b == b'\n') {
+            if json.is_empty() && !plain {
+                plain = part
+                    .iter()
+                    .find(|b| !b.is_ascii_whitespace())
+                    .is_some_and(|b| *b != b'{');
+            }
+            if plain {
+                if out.send(Wire::Diagnostic(part.to_vec())).is_err() {
+                    return;
+                }
+                plain = !part.ends_with(b"\n");
+            } else {
+                json.extend_from_slice(part);
+                if part.ends_with(b"\n") {
+                    if out
+                        .send(Wire::Line(String::from_utf8_lossy(&json).into_owned()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    json.clear();
+                }
+            }
+        }
+    }
+    if !json.is_empty() {
+        let _ = out.send(Wire::Line(String::from_utf8_lossy(&json).into_owned()));
+    }
+    let _ = out.send(Wire::End);
+}
+
+fn retain_diagnostic(tail: &mut String, bytes: &[u8]) {
+    tail.push_str(&String::from_utf8_lossy(bytes));
+    let offset = tail.ceil_char_boundary(tail.len().saturating_sub(2048));
+    tail.drain(..offset);
+}
+
 fn execute(
     mut cmd: Command,
     mode: Mode,
     cwd: &Path,
     prompt: &str,
     session: Option<String>,
+    mcp_servers: Vec<Value>,
     ui: &Sender<Event>,
     reader: Sender<Wire>,
     wire: Receiver<Wire>,
@@ -337,6 +509,7 @@ fn execute(
         cmd.process_group(0);
     }
     let mut state = Engine::new(mode, cwd, prompt, session, ui);
+    state.set_mcp_servers(mcp_servers);
     let mut diagnostic = String::new();
     let result = (|| -> Result<(), String> {
         let mut child = cmd
@@ -344,22 +517,23 @@ fn execute(
             .map_err(|e| format!("No se pudo iniciar el agente: {e}"))?;
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
         let out = reader.clone();
+        thread::spawn(move || read_agent_stdout(stdout, out));
         thread::spawn(move || {
-            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if out.send(Wire::Line(l)).is_err() {
-                    return;
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if reader.send(Wire::Diagnostic(buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
-            let _ = out.send(Wire::End);
-        });
-        thread::spawn(move || {
-            for l in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if reader.send(Wire::Diagnostic(l)).is_err() {
-                    return;
-                }
-            }
+            let _ = reader.send(Wire::StderrEnd);
         });
         let mut send = |v: Value| {
             writeln!(stdin, "{v}")
@@ -368,20 +542,36 @@ fn execute(
         };
         let outcome = (|| {
             send(state.first())?;
+            let mut stderr_closed = false;
             loop {
                 match wire.recv().map_err(|e| e.to_string())? {
                     Wire::Cancel => return Err("Turno cancelado.".into()),
+                    Wire::StderrEnd => stderr_closed = true,
                     Wire::End => {
-                        return Err(if diagnostic.is_empty() {
+                        // stdout puede cerrar un instante antes del último error de stderr.
+                        if !stderr_closed {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_millis(100);
+                            while let Some(left) =
+                                deadline.checked_duration_since(std::time::Instant::now())
+                            {
+                                let Ok(Wire::Diagnostic(bytes)) = wire.recv_timeout(left) else {
+                                    break;
+                                };
+                                retain_diagnostic(&mut diagnostic, &bytes);
+                            }
+                        }
+                        return Err(if diagnostic.trim().is_empty() {
                             "El agente cerró el canal antes de completar el turno.".to_owned()
                         } else {
-                            diagnostic.clone()
-                        })
+                            diagnostic.trim().to_owned()
+                        });
                     }
-                    Wire::Diagnostic(s) => {
-                        if !s.trim().is_empty() {
-                            diagnostic = s.chars().take(1200).collect();
-                            state.auth_notice(&s);
+                    Wire::Diagnostic(bytes) => {
+                        retain_diagnostic(&mut diagnostic, &bytes);
+                        let _ = ui.send(Event::Output(bytes));
+                        for line in diagnostic.lines() {
+                            state.auth_notice(line);
                         }
                     }
                     Wire::Reply(v) => {
@@ -399,6 +589,7 @@ fn execute(
                             }
                         } else {
                             state.auth_notice(&s);
+                            let _ = ui.send(Event::Output(s.into_bytes()));
                         }
                     }
                 }
@@ -444,7 +635,9 @@ fn execute(
 pub fn mentions(root: &Path, text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
-        let Some(p) = word.strip_prefix('@') else { continue };
+        let Some(p) = word.strip_prefix('@') else {
+            continue;
+        };
         let p = p.trim_end_matches([',', '.', ';', ':', ')', '?', '!']);
         if p.is_empty() || p.contains("..") || out.iter().any(|x| x == p) {
             continue;
@@ -468,7 +661,9 @@ pub fn attach_mentions(root: &Path, text: &str) -> String {
     let mut out = format!("{text}\n\nArchivos mencionados (contenido actual):");
     let mut used = 0;
     for f in files {
-        let Ok(bytes) = std::fs::read(root.join(&f)) else { continue };
+        let Ok(bytes) = std::fs::read(root.join(&f)) else {
+            continue;
+        };
         if bytes.iter().take(8000).any(|b| *b == 0) {
             out.push_str(&format!("\n\n--- {f} (binario, no se adjunta) ---"));
             continue;
@@ -476,12 +671,18 @@ pub fn attach_mentions(root: &Path, text: &str) -> String {
         let body = String::from_utf8_lossy(&bytes);
         let room = PER_FILE.min(TOTAL.saturating_sub(used));
         if room == 0 {
-            out.push_str(&format!("\n\n--- {f} (no se adjunta: límite de contexto; léelo tú) ---"));
+            out.push_str(&format!(
+                "\n\n--- {f} (no se adjunta: límite de contexto; léelo tú) ---"
+            ));
             continue;
         }
         let cut: String = body.chars().take(room).collect();
         used += cut.len();
-        let note = if cut.len() < body.len() { " (recortado; léelo completo si hace falta)" } else { "" };
+        let note = if cut.len() < body.len() {
+            " (recortado; léelo completo si hace falta)"
+        } else {
+            ""
+        };
         out.push_str(&format!("\n\n--- {f}{note} ---\n```\n{cut}\n```"));
     }
     out

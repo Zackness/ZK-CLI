@@ -90,7 +90,10 @@ pub fn parse_summary(body: &str) -> Option<Vec<(Change, Decision)>> {
                 (
                     Change {
                         path: f["path"].as_str().unwrap_or("").to_owned(),
-                        status: f["status"].as_str().and_then(|s| s.chars().next()).unwrap_or('M'),
+                        status: f["status"]
+                            .as_str()
+                            .and_then(|s| s.chars().next())
+                            .unwrap_or('M'),
                         added: f["added"].as_u64().unwrap_or(0) as usize,
                         removed: f["removed"].as_u64().unwrap_or(0) as usize,
                     },
@@ -102,15 +105,26 @@ pub fn parse_summary(body: &str) -> Option<Vec<(Change, Decision)>> {
 }
 
 impl Review {
-    pub fn from_message(shadow: Shadow, chat_id: i64, msg_index: usize, body: &str) -> Result<Self, String> {
-        let v: Value = serde_json::from_str(body).map_err(|_| "resumen de cambios dañado".to_string())?;
+    pub fn from_message(
+        shadow: Shadow,
+        chat_id: i64,
+        msg_index: usize,
+        body: &str,
+    ) -> Result<Self, String> {
+        let v: Value =
+            serde_json::from_str(body).map_err(|_| "resumen de cambios dañado".to_string())?;
         let (Some(before), Some(after)) = (v["before"].as_str(), v["after"].as_str()) else {
             return Err("resumen de cambios sin fotos".into());
         };
         let files = parse_summary(body)
             .unwrap_or_default()
             .into_iter()
-            .map(|(change, decision)| ReviewFile { change, decision, diff: None, rejected_hunks: vec![] })
+            .map(|(change, decision)| ReviewFile {
+                change,
+                decision,
+                diff: None,
+                rejected_hunks: vec![],
+            })
             .collect::<Vec<_>>();
         if files.is_empty() {
             return Err("este turno no cambió archivos".into());
@@ -152,7 +166,9 @@ impl Review {
     /// Carga (una vez) el diff del archivo seleccionado.
     pub fn load_diff(&mut self) {
         let (before, after) = (self.before.clone(), self.after.clone());
-        let Some(f) = self.files.get_mut(self.sel) else { return };
+        let Some(f) = self.files.get_mut(self.sel) else {
+            return;
+        };
         if f.diff.is_none() {
             match self.shadow.file_diff(&before, &after, &f.change.path) {
                 Ok(d) => {
@@ -179,7 +195,10 @@ impl Review {
     }
 
     pub fn move_hunk(&mut self, delta: isize) {
-        let n = self.current().and_then(|f| f.diff.as_ref()).map_or(0, |d| d.hunks.len()) as isize;
+        let n = self
+            .current()
+            .and_then(|f| f.diff.as_ref())
+            .map_or(0, |d| d.hunks.len()) as isize;
         if n == 0 {
             return;
         }
@@ -205,7 +224,9 @@ impl Review {
     pub fn accept_file(&mut self) {
         self.confirm_all = false;
         let after = self.after.clone();
-        let Some(f) = self.files.get_mut(self.sel) else { return };
+        let Some(f) = self.files.get_mut(self.sel) else {
+            return;
+        };
         if matches!(f.decision, Decision::Rejected | Decision::Partial) {
             if let Err(e) = self.shadow.restore_file(&after, &f.change.path) {
                 self.note = e;
@@ -224,7 +245,9 @@ impl Review {
     pub fn reject_file(&mut self) {
         self.confirm_all = false;
         let before = self.before.clone();
-        let Some(f) = self.files.get_mut(self.sel) else { return };
+        let Some(f) = self.files.get_mut(self.sel) else {
+            return;
+        };
         if f.decision == Decision::Rejected {
             return;
         }
@@ -243,7 +266,9 @@ impl Review {
     pub fn reject_hunk(&mut self) {
         self.confirm_all = false;
         let hunk = self.hunk;
-        let Some(f) = self.files.get_mut(self.sel) else { return };
+        let Some(f) = self.files.get_mut(self.sel) else {
+            return;
+        };
         let Some(d) = f.diff.as_ref() else { return };
         if d.binary || d.hunks.is_empty() {
             self.note = "Este archivo no tiene bloques: usa r para rechazarlo entero".into();
@@ -332,7 +357,11 @@ mod tests {
         std::fs::write(root.join("b.txt"), "b\n").unwrap();
         let s = Shadow::open(&base.join("d"), &root).unwrap();
         let before = s.snapshot("a").unwrap();
-        std::fs::write(root.join("a.txt"), body.replace("l1\n", "L1\n").replace("l14\n", "L14\n")).unwrap();
+        std::fs::write(
+            root.join("a.txt"),
+            body.replace("l1\n", "L1\n").replace("l14\n", "L14\n"),
+        )
+        .unwrap();
         std::fs::write(root.join("b.txt"), "B\n").unwrap();
         std::fs::write(root.join("c.txt"), "nuevo\n").unwrap();
         let after = s.snapshot("b").unwrap();
@@ -351,7 +380,9 @@ mod tests {
         assert!(a.starts_with("L1\n") && a.ends_with("l14\n"));
         // Aceptar de nuevo devuelve la versión del agente.
         r.accept_file();
-        assert!(std::fs::read_to_string(root.join("a.txt")).unwrap().ends_with("L14\n"));
+        assert!(std::fs::read_to_string(root.join("a.txt"))
+            .unwrap()
+            .ends_with("L14\n"));
         // b.txt: rechazar entero.
         r.move_file(1);
         r.reject_file();
@@ -362,7 +393,11 @@ mod tests {
         r.reject_all();
         assert!(!root.join("c.txt").exists());
         assert!(r.files.iter().all(|f| f.decision == Decision::Rejected));
-        let states: Vec<_> = parse_summary(&r.body()).unwrap().into_iter().map(|(_, d)| d).collect();
+        let states: Vec<_> = parse_summary(&r.body())
+            .unwrap()
+            .into_iter()
+            .map(|(_, d)| d)
+            .collect();
         assert_eq!(states, vec![Decision::Rejected; 3]);
         assert_eq!(r.touched.len(), 3);
         let _ = std::fs::remove_dir_all(&base);

@@ -143,8 +143,8 @@ impl Editor {
             return Err(io::Error::other("archivo demasiado grande (> 8 MB)"));
         }
         let bytes = fs::read(path)?;
-        let text = String::from_utf8(bytes)
-            .map_err(|_| io::Error::other("archivo binario o no UTF-8"))?;
+        let text =
+            String::from_utf8(bytes).map_err(|_| io::Error::other("archivo binario o no UTF-8"))?;
         Ok(Self::from_text(Some(path.to_path_buf()), &text))
     }
 
@@ -354,8 +354,12 @@ impl Editor {
             match key.code {
                 KeyCode::Char('s') => self.save(),
                 KeyCode::Char('r') if self.mode == Mode::Normal => self.redo(),
-                KeyCode::Char('d') if self.mode == Mode::Normal => self.move_vert((self.view_h / 2) as isize),
-                KeyCode::Char('u') if self.mode == Mode::Normal => self.move_vert(-((self.view_h / 2) as isize)),
+                KeyCode::Char('d') if self.mode == Mode::Normal => {
+                    self.move_vert((self.view_h / 2) as isize)
+                }
+                KeyCode::Char('u') if self.mode == Mode::Normal => {
+                    self.move_vert(-((self.view_h / 2) as isize))
+                }
                 _ => {}
             }
             return;
@@ -539,7 +543,11 @@ impl Editor {
             }
             self.message = "cortado".into();
         } else {
-            self.message = if whole_line { "línea copiada".into() } else { "copiado".into() };
+            self.message = if whole_line {
+                "línea copiada".into()
+            } else {
+                "copiado".into()
+            };
         }
     }
 
@@ -557,7 +565,11 @@ impl Editor {
             _ => (self.cy, self.cx),
         };
         for step in 0..=n {
-            let y = if backwards { (sy + n * 2 - step) % n } else { (sy + step) % n };
+            let y = if backwards {
+                (sy + n * 2 - step) % n
+            } else {
+                (sy + step) % n
+            };
             let line = self.lines[y].to_lowercase();
             let hits: Vec<usize> = line
                 .match_indices(&q)
@@ -611,7 +623,11 @@ impl Editor {
         self.checkpoint();
         for y in y1..=y2 {
             if back {
-                let n = self.lines[y].chars().take(TAB).take_while(|c| *c == ' ').count();
+                let n = self.lines[y]
+                    .chars()
+                    .take(TAB)
+                    .take_while(|c| *c == ' ')
+                    .count();
                 self.lines[y].drain(..n);
                 if y == self.cy {
                     self.cx = self.cx.saturating_sub(n);
@@ -625,7 +641,14 @@ impl Editor {
         }
         if let Some((ay, ax)) = self.anchor {
             if (y1..=y2).contains(&ay) {
-                self.anchor = Some((ay, if back { ax.saturating_sub(TAB) } else { ax + TAB }));
+                self.anchor = Some((
+                    ay,
+                    if back {
+                        ax.saturating_sub(TAB)
+                    } else {
+                        ax + TAB
+                    },
+                ));
             }
         }
         self.clamp();
@@ -640,8 +663,14 @@ impl Editor {
         // Moverse: con Shift amplía la selección; sin Shift la quita.
         let moving = matches!(
             key.code,
-            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
-                | KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
+            KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown
         );
         if moving {
             self.typing = false;
@@ -1266,7 +1295,11 @@ impl Editor {
             if c == '\t' {
                 let n = TAB - col % TAB;
                 for _ in 0..n {
-                    cells.push(Cell { ch: ' ', style, width: 1 });
+                    cells.push(Cell {
+                        ch: ' ',
+                        style,
+                        width: 1,
+                    });
                 }
                 col += n;
             } else {
@@ -1295,7 +1328,11 @@ impl Editor {
         // El salto de línea seleccionado se ve como una celda más.
         if let (Some((_, b)), Some(s)) = (range, sel) {
             if b > char_len(raw) {
-                cells.push(Cell { ch: ' ', style: base.patch(s), width: 1 });
+                cells.push(Cell {
+                    ch: ' ',
+                    style: base.patch(s),
+                    width: 1,
+                });
             }
         }
         cells
@@ -1343,7 +1380,11 @@ mod tests {
 
     fn type_str(ed: &mut Editor, s: &str) {
         for c in s.chars() {
-            ed.on_key(key(if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) }));
+            ed.on_key(key(if c == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(c)
+            }));
         }
     }
 
@@ -1398,10 +1439,20 @@ mod tests {
     }
 
     fn ctrl(c: char) -> KeyEvent {
-        KeyEvent { code: KeyCode::Char(c), modifiers: KeyModifiers::CONTROL, kind: KeyEventKind::Press, state: KeyEventState::NONE }
+        KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
     }
     fn shift(code: KeyCode) -> KeyEvent {
-        KeyEvent { code, modifiers: KeyModifiers::SHIFT, kind: KeyEventKind::Press, state: KeyEventState::NONE }
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::SHIFT,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
     }
 
     #[test]
@@ -1460,7 +1511,10 @@ mod tests {
         // Tab con varias líneas seleccionadas indenta; Shift+Tab quita.
         ed.select((0, 0), (1, 3));
         ed.on_key(key(KeyCode::Tab));
-        assert_eq!(&ed.lines[..2], &["    fn a() {}".to_string(), "    fn b() {}".to_string()]);
+        assert_eq!(
+            &ed.lines[..2],
+            &["    fn a() {}".to_string(), "    fn b() {}".to_string()]
+        );
         ed.on_key(key(KeyCode::BackTab));
         assert_eq!(ed.lines[1], "fn b() {}");
         // Clic en la columna 3 de la línea 2.

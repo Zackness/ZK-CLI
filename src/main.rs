@@ -8,9 +8,12 @@ mod finder;
 mod git;
 mod highlight;
 mod knowledge;
+mod local_model;
 mod lsp;
-mod persist;
+mod mcp;
 mod parallel;
+mod persist;
+mod plugins;
 mod pty;
 mod review;
 mod rules;
@@ -68,7 +71,13 @@ fn print_history(query: Option<&str>) -> io::Result<()> {
         Ok(rows) => {
             for r in rows {
                 let text = r.text.replace('\n', " ⏎ ");
-                println!("{} | {} | {} | {}", persist::format_ts(r.ts), r.root, r.title, text);
+                println!(
+                    "{} | {} | {} | {}",
+                    persist::format_ts(r.ts),
+                    r.root,
+                    r.title,
+                    text
+                );
             }
         }
         Err(e) => {
@@ -100,8 +109,15 @@ fn main() -> io::Result<()> {
                 return print_history(if q.is_empty() { None } else { Some(&q) });
             }
             "--index" => {
-                let dir = args.next().map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-                let root = if dir.is_dir() { dir } else { dir.parent().unwrap_or(Path::new(".")).to_path_buf() };
+                let dir = args
+                    .next()
+                    .map(PathBuf::from)
+                    .unwrap_or(std::env::current_dir()?);
+                let root = if dir.is_dir() {
+                    dir
+                } else {
+                    dir.parent().unwrap_or(Path::new(".")).to_path_buf()
+                };
                 match persist::Store::open(&root).and_then(|s| knowledge::refresh(&s, &root)) {
                     Ok(n) => println!(
                         "índice listo: {n} fragmentos en {} , .zk/INDEX.md y .zk/search.tsv",
@@ -134,7 +150,10 @@ fn main() -> io::Result<()> {
     let (root, open) = match arg {
         Some(p) if p.is_file() => {
             let abs = std::fs::canonicalize(&p).unwrap_or(p);
-            let root = abs.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+            let root = abs
+                .parent()
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
             (root, Some(abs))
         }
         Some(p) if p.is_dir() => (std::fs::canonicalize(&p).unwrap_or(p), None),
@@ -156,7 +175,12 @@ fn main() -> io::Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     let mut app = App::new(root, open, store, restore);
@@ -164,7 +188,10 @@ fn main() -> io::Result<()> {
     if let Some(e) = store_err {
         app.notice = format!("sin persistencia: {e}");
     }
-    let mut ws = Workspaces { apps: vec![app], active: 0 };
+    let mut ws = Workspaces {
+        apps: vec![app],
+        active: 0,
+    };
     let result = run(&mut terminal, &mut ws);
     for app in &mut ws.apps {
         app.finish();
@@ -179,10 +206,16 @@ fn handle_event(app: &mut App, ev: Event) {
     match ev {
         Event::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
         Event::Paste(text) => app.on_paste(&text),
-        Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => app.on_click(m.column, m.row),
-        Event::Mouse(m) if m.kind == MouseEventKind::Drag(MouseButton::Left) => app.on_drag(m.column, m.row),
+        Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+            app.on_click(m.column, m.row)
+        }
+        Event::Mouse(m) if m.kind == MouseEventKind::Drag(MouseButton::Left) => {
+            app.on_drag(m.column, m.row)
+        }
         Event::Mouse(m) if m.kind == MouseEventKind::ScrollUp => app.on_wheel(m.column, m.row, 3),
-        Event::Mouse(m) if m.kind == MouseEventKind::ScrollDown => app.on_wheel(m.column, m.row, -3),
+        Event::Mouse(m) if m.kind == MouseEventKind::ScrollDown => {
+            app.on_wheel(m.column, m.row, -3)
+        }
         _ => {}
     }
 }
@@ -218,7 +251,12 @@ impl Workspaces {
         }
         let n = self.apps.len();
         let app = &mut self.apps[self.active];
-        let name = app.tree.root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = app
+            .tree
+            .root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if app.notice.is_empty() {
             app.notice = format!("Repo {name} · {n} abiertos · Alt+O para cambiar");
         }
@@ -290,7 +328,13 @@ fn run(terminal: &mut Term, ws: &mut Workspaces) -> io::Result<()> {
         }
 
         // `|` (no `||`) para consumir las marcas de ambos grupos de PTY.
-        if app.terms.take_dirty() | app.agents.take_dirty() | app.poll_chat() | app.poll_search() | app.lsp_tick() {
+        if app.terms.take_dirty()
+            | app.agents.take_dirty()
+            | app.poll_chat()
+            | app.poll_search()
+            | app.poll_plugins()
+            | app.lsp_tick()
+        {
             needs_draw = true;
         }
 
@@ -306,7 +350,12 @@ fn run(terminal: &mut Term, ws: &mut Workspaces) -> io::Result<()> {
         // Los avisos se ocultan solos a los 8 s (las confirmaciones esperan respuesta).
         if (!app.notice.is_empty() || !app.editor.message.is_empty())
             && !app.confirming()
-            && &app.notice_seen.0 == if app.notice.is_empty() { &app.editor.message } else { &app.notice }
+            && &app.notice_seen.0
+                == if app.notice.is_empty() {
+                    &app.editor.message
+                } else {
+                    &app.notice
+                }
             && app.notice_seen.1.elapsed() > Duration::from_secs(8)
         {
             app.notice.clear();
@@ -341,7 +390,10 @@ mod tests {
         std::fs::write(a.join("a.txt"), "uno\n").unwrap();
         let a = std::fs::canonicalize(&a).unwrap();
         let b = std::fs::canonicalize(&b).unwrap();
-        let mut ws = Workspaces { apps: vec![App::new(a.clone(), Some(a.join("a.txt")), None, false)], active: 0 };
+        let mut ws = Workspaces {
+            apps: vec![App::new(a.clone(), Some(a.join("a.txt")), None, false)],
+            active: 0,
+        };
         // Editar en A sin guardar.
         ws.apps[0].on_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
         assert_eq!(ws.apps[0].editor.lines[0], "Xuno");

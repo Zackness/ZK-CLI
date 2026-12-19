@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
@@ -35,7 +35,12 @@ pub fn spec_for(path: &Path) -> Option<(Spec, &'static str)> {
     };
     Some(match ext.as_str() {
         "rs" => (
-            Spec { key: "rust", cmd: "rust-analyzer", args: &[], install: "rustup component add rust-analyzer" },
+            Spec {
+                key: "rust",
+                cmd: "rust-analyzer",
+                args: &[],
+                install: "rustup component add rust-analyzer",
+            },
             "rust",
         ),
         "ts" | "mts" | "cts" => (TS, "typescript"),
@@ -43,12 +48,30 @@ pub fn spec_for(path: &Path) -> Option<(Spec, &'static str)> {
         "js" | "mjs" | "cjs" => (TS, "javascript"),
         "jsx" => (TS, "javascriptreact"),
         "py" => (
-            Spec { key: "py", cmd: "pyright-langserver", args: &["--stdio"], install: "npm i -g pyright" },
+            Spec {
+                key: "py",
+                cmd: "pyright-langserver",
+                args: &["--stdio"],
+                install: "npm i -g pyright",
+            },
             "python",
         ),
-        "go" => (Spec { key: "go", cmd: "gopls", args: &[], install: "go install golang.org/x/tools/gopls@latest" }, "go"),
+        "go" => (
+            Spec {
+                key: "go",
+                cmd: "gopls",
+                args: &[],
+                install: "go install golang.org/x/tools/gopls@latest",
+            },
+            "go",
+        ),
         "c" | "h" | "cc" | "cpp" | "hpp" | "cxx" => (
-            Spec { key: "c", cmd: "clangd", args: &[], install: "sudo apt install clangd" },
+            Spec {
+                key: "c",
+                cmd: "clangd",
+                args: &[],
+                install: "sudo apt install clangd",
+            },
             if ext == "c" || ext == "h" { "c" } else { "cpp" },
         ),
         _ => return None,
@@ -78,7 +101,9 @@ pub fn uri(path: &Path) -> String {
     let mut out = String::from("file://");
     for b in path.to_string_lossy().bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -168,7 +193,11 @@ pub enum Event {
     /// Ir a (archivo, línea base 0, columna UTF-16).
     Goto(PathBuf, usize, usize),
     NotFound(String),
-    Completions { path: PathBuf, line: usize, items: Vec<Completion> },
+    Completions {
+        path: PathBuf,
+        line: usize,
+        items: Vec<Completion>,
+    },
 }
 
 enum Pending {
@@ -221,21 +250,29 @@ pub fn read_message(r: &mut impl BufRead) -> Option<Value> {
 
 impl Client {
     pub fn start(spec: &Spec, root: &Path) -> Result<Self, String> {
-        let bin = crate::agents::resolve_bin(spec.cmd);
-        let mut child = Command::new(&bin)
+        let mut child = crate::agents::command(spec.cmd)
             .args(spec.args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| format!("{} no está instalado · instálalo con: {}", spec.cmd, spec.install))?;
+            .map_err(|_| {
+                format!(
+                    "{} no está instalado · instálalo con: {}",
+                    spec.cmd, spec.install
+                )
+            })?;
         let mut stdin = child.stdin.take().ok_or("sin stdin")?;
         let stdout = child.stdout.take().ok_or("sin stdout")?;
         let (out, wire) = mpsc::channel::<Value>();
         thread::spawn(move || {
             for v in wire {
-                if stdin.write_all(&frame(&v)).and_then(|_| stdin.flush()).is_err() {
+                if stdin
+                    .write_all(&frame(&v))
+                    .and_then(|_| stdin.flush())
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -249,7 +286,16 @@ impl Client {
                 }
             }
         });
-        let mut c = Self { child, out, rx, next_id: 1, pending: HashMap::new(), ready: false, queue: vec![], name: spec.cmd };
+        let mut c = Self {
+            child,
+            out,
+            rx,
+            next_id: 1,
+            pending: HashMap::new(),
+            ready: false,
+            queue: vec![],
+            name: spec.cmd,
+        };
         let root_uri = uri(root);
         c.request(
             "initialize",
@@ -279,7 +325,9 @@ impl Client {
         let id = self.next_id;
         self.next_id += 1;
         self.pending.insert(id, kind);
-        let _ = self.out.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        let _ = self
+            .out
+            .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
     }
 
     fn notify(&mut self, method: &str, params: Value) {
@@ -298,7 +346,9 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.out.send(json!({"jsonrpc":"2.0","id":0,"method":"shutdown"}));
+        let _ = self
+            .out
+            .send(json!({"jsonrpc":"2.0","id":0,"method":"shutdown"}));
         let _ = self.out.send(json!({"jsonrpc":"2.0","method":"exit"}));
         thread::sleep(std::time::Duration::from_millis(20));
         let _ = self.child.kill();
@@ -383,7 +433,14 @@ impl Manager {
             Ok(k) => k,
             Err(msg) => return msg,
         };
-        self.docs.insert(path.to_path_buf(), Doc { key, version: 1, rev });
+        self.docs.insert(
+            path.to_path_buf(),
+            Doc {
+                key,
+                version: 1,
+                rev,
+            },
+        );
         if let Some(c) = self.clients.get_mut(key) {
             c.notify(
                 "textDocument/didOpen",
@@ -394,8 +451,15 @@ impl Manager {
     }
 
     pub fn saved(&mut self, path: &Path) {
-        if let Some(c) = self.docs.get(path).and_then(|d| self.clients.get_mut(d.key)) {
-            c.notify("textDocument/didSave", json!({"textDocument":{"uri":uri(path)}}));
+        if let Some(c) = self
+            .docs
+            .get(path)
+            .and_then(|d| self.clients.get_mut(d.key))
+        {
+            c.notify(
+                "textDocument/didSave",
+                json!({"textDocument":{"uri":uri(path)}}),
+            );
         }
     }
 
@@ -403,9 +467,20 @@ impl Manager {
         self.docs.contains_key(path)
     }
 
-    fn position_request(&mut self, path: &Path, method: &str, line: usize, col16: usize, kind: Pending) -> bool {
-        let Some(key) = self.docs.get(path).map(|d| d.key) else { return false };
-        let Some(c) = self.clients.get_mut(key) else { return false };
+    fn position_request(
+        &mut self,
+        path: &Path,
+        method: &str,
+        line: usize,
+        col16: usize,
+        kind: Pending,
+    ) -> bool {
+        let Some(key) = self.docs.get(path).map(|d| d.key) else {
+            return false;
+        };
+        let Some(c) = self.clients.get_mut(key) else {
+            return false;
+        };
         c.request(
             method,
             json!({"textDocument":{"uri":uri(path)},"position":{"line":line,"character":col16}}),
@@ -415,11 +490,20 @@ impl Manager {
     }
 
     pub fn definition(&mut self, path: &Path, line: usize, col16: usize) -> bool {
-        self.position_request(path, "textDocument/definition", line, col16, Pending::Definition)
+        self.position_request(
+            path,
+            "textDocument/definition",
+            line,
+            col16,
+            Pending::Definition,
+        )
     }
 
     pub fn completion(&mut self, path: &Path, line: usize, col16: usize) -> bool {
-        let kind = Pending::Completion { path: path.to_path_buf(), line };
+        let kind = Pending::Completion {
+            path: path.to_path_buf(),
+            line,
+        };
         self.position_request(path, "textDocument/completion", line, col16, kind)
     }
 
@@ -459,7 +543,13 @@ fn severity_of(v: &Value) -> u8 {
     v["severity"].as_u64().unwrap_or(1).clamp(1, 4) as u8
 }
 
-fn handle(c: &mut Client, v: Value, diags: &mut HashMap<PathBuf, Vec<Diag>>, events: &mut Vec<Event>, status: &mut String) {
+fn handle(
+    c: &mut Client,
+    v: Value,
+    diags: &mut HashMap<PathBuf, Vec<Diag>>,
+    events: &mut Vec<Event>,
+    status: &mut String,
+) {
     let method = v["method"].as_str().unwrap_or("");
     // Petición del servidor: se responde lo mínimo para que siga.
     if !method.is_empty() && !v["id"].is_null() {
@@ -470,23 +560,34 @@ fn handle(c: &mut Client, v: Value, diags: &mut HashMap<PathBuf, Vec<Diag>>, eve
             }
             _ => Value::Null,
         };
-        let _ = c.out.send(json!({"jsonrpc":"2.0","id":v["id"],"result":result}));
+        let _ = c
+            .out
+            .send(json!({"jsonrpc":"2.0","id":v["id"],"result":result}));
         return;
     }
     match method {
         "textDocument/publishDiagnostics" => {
-            let Some(path) = v["params"]["uri"].as_str().and_then(path_of) else { return };
+            let Some(path) = v["params"]["uri"].as_str().and_then(path_of) else {
+                return;
+            };
             let list = v["params"]["diagnostics"]
                 .as_array()
                 .map(|a| {
                     a.iter()
                         .map(|d| Diag {
                             line: d["range"]["start"]["line"].as_u64().unwrap_or(0) as usize,
-                            start16: d["range"]["start"]["character"].as_u64().unwrap_or(0) as usize,
+                            start16: d["range"]["start"]["character"].as_u64().unwrap_or(0)
+                                as usize,
                             end_line: d["range"]["end"]["line"].as_u64().unwrap_or(0) as usize,
                             end16: d["range"]["end"]["character"].as_u64().unwrap_or(0) as usize,
                             severity: severity_of(d),
-                            message: d["message"].as_str().unwrap_or("").lines().next().unwrap_or("").to_owned(),
+                            message: d["message"]
+                                .as_str()
+                                .unwrap_or("")
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .to_owned(),
                         })
                         .collect::<Vec<_>>()
                 })
@@ -503,9 +604,19 @@ fn handle(c: &mut Client, v: Value, diags: &mut HashMap<PathBuf, Vec<Diag>>, eve
             *status = match val["kind"].as_str() {
                 Some("end") => String::new(),
                 _ => {
-                    let title = val["title"].as_str().or(val["message"].as_str()).unwrap_or("");
-                    let pct = val["percentage"].as_u64().map(|p| format!(" {p}%")).unwrap_or_default();
-                    if title.is_empty() { status.clone() } else { format!("{}: {title}{pct}", c.name) }
+                    let title = val["title"]
+                        .as_str()
+                        .or(val["message"].as_str())
+                        .unwrap_or("");
+                    let pct = val["percentage"]
+                        .as_u64()
+                        .map(|p| format!(" {p}%"))
+                        .unwrap_or_default();
+                    if title.is_empty() {
+                        status.clone()
+                    } else {
+                        format!("{}: {title}{pct}", c.name)
+                    }
                 }
             };
             return;
@@ -515,31 +626,49 @@ fn handle(c: &mut Client, v: Value, diags: &mut HashMap<PathBuf, Vec<Diag>>, eve
     }
     // Respuesta a una petición nuestra.
     let Some(id) = v["id"].as_i64() else { return };
-    let Some(kind) = c.pending.remove(&id) else { return };
+    let Some(kind) = c.pending.remove(&id) else {
+        return;
+    };
     if let Some(err) = v.get("error") {
         if !matches!(kind, Pending::Initialize) {
-            events.push(Event::NotFound(err["message"].as_str().unwrap_or("error del servidor").to_owned()));
+            events.push(Event::NotFound(
+                err["message"]
+                    .as_str()
+                    .unwrap_or("error del servidor")
+                    .to_owned(),
+            ));
         }
         return;
     }
     let r = &v["result"];
     match kind {
         Pending::Initialize => {
-            let _ = c.out.send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
+            let _ = c
+                .out
+                .send(json!({"jsonrpc":"2.0","method":"initialized","params":{}}));
             c.ready = true;
             for m in std::mem::take(&mut c.queue) {
                 let _ = c.out.send(m);
             }
         }
         Pending::Definition => {
-            let first = if r.is_array() { r.get(0).cloned() } else { Some(r.clone()) }.filter(|x| !x.is_null());
+            let first = if r.is_array() {
+                r.get(0).cloned()
+            } else {
+                Some(r.clone())
+            }
+            .filter(|x| !x.is_null());
             let Some(loc) = first else {
                 events.push(Event::NotFound("No se encontró la definición".into()));
                 return;
             };
             // Location {uri, range} o LocationLink {targetUri, targetSelectionRange}.
             let u = loc["uri"].as_str().or(loc["targetUri"].as_str());
-            let range = if loc["targetSelectionRange"].is_object() { &loc["targetSelectionRange"] } else { &loc["range"] };
+            let range = if loc["targetSelectionRange"].is_object() {
+                &loc["targetSelectionRange"]
+            } else {
+                &loc["range"]
+            };
             match u.and_then(path_of) {
                 Some(p) => events.push(Event::Goto(
                     p,
@@ -550,7 +679,11 @@ fn handle(c: &mut Client, v: Value, diags: &mut HashMap<PathBuf, Vec<Diag>>, eve
             }
         }
         Pending::Completion { path, line } => {
-            let items = r["items"].as_array().or(r.as_array()).cloned().unwrap_or_default();
+            let items = r["items"]
+                .as_array()
+                .or(r.as_array())
+                .cloned()
+                .unwrap_or_default();
             let mut list: Vec<(String, Completion)> = items
                 .iter()
                 .filter_map(|it| {
@@ -564,7 +697,13 @@ fn handle(c: &mut Client, v: Value, diags: &mut HashMap<PathBuf, Vec<Diag>>, eve
                     Some((
                         sort,
                         Completion {
-                            detail: it["detail"].as_str().unwrap_or("").lines().next().unwrap_or("").to_owned(),
+                            detail: it["detail"]
+                                .as_str()
+                                .unwrap_or("")
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .to_owned(),
                             insert: strip_snippet(&raw),
                             label,
                         },
@@ -573,7 +712,11 @@ fn handle(c: &mut Client, v: Value, diags: &mut HashMap<PathBuf, Vec<Diag>>, eve
                 .collect();
             list.sort_by(|a, b| a.0.cmp(&b.0));
             list.truncate(300);
-            events.push(Event::Completions { path, line, items: list.into_iter().map(|(_, c)| c).collect() });
+            events.push(Event::Completions {
+                path,
+                line,
+                items: list.into_iter().map(|(_, c)| c).collect(),
+            });
         }
     }
 }
@@ -597,25 +740,42 @@ mod tests {
     #[test]
     fn snippets_become_plain_text() {
         assert_eq!(strip_snippet("println!(${1:x})$0"), "println!(x)");
-        assert_eq!(strip_snippet("fn ${1:name}($2) {\n    $0\n}"), "fn name() {\n    \n}");
+        assert_eq!(
+            strip_snippet("fn ${1:name}($2) {\n    $0\n}"),
+            "fn name() {\n    \n}"
+        );
         assert_eq!(strip_snippet("push"), "push");
     }
 
     #[test]
     fn reads_framed_messages() {
         let body = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
-        let raw = format!("Content-Length: {}\r\nContent-Type: x\r\n\r\n{body}", body.len());
+        let raw = format!(
+            "Content-Length: {}\r\nContent-Type: x\r\n\r\n{body}",
+            body.len()
+        );
         let v = read_message(&mut std::io::Cursor::new(raw.into_bytes())).unwrap();
         assert_eq!(v["id"], 1);
-        assert_eq!(frame(&v).len(), format!("Content-Length: {}\r\n\r\n", v.to_string().len()).len() + v.to_string().len());
+        assert_eq!(
+            frame(&v).len(),
+            format!("Content-Length: {}\r\n\r\n", v.to_string().len()).len() + v.to_string().len()
+        );
     }
 
     #[test]
     fn missing_server_is_reported_once_with_install_hint() {
         let mut m = Manager::new(std::env::temp_dir());
-        let spec = Spec { key: "nada", cmd: "zk-servidor-que-no-existe", args: &[], install: "instalar-x" };
+        let spec = Spec {
+            key: "nada",
+            cmd: "zk-servidor-que-no-existe",
+            args: &[],
+            install: "instalar-x",
+        };
         let err = Client::start(&spec, &std::env::temp_dir()).err().unwrap();
         assert!(err.contains("instalar-x"));
-        assert!(m.sync(Path::new("/tmp/x.txt"), "", 1).is_none(), "sin servidor para .txt no avisa");
+        assert!(
+            m.sync(Path::new("/tmp/x.txt"), "", 1).is_none(),
+            "sin servidor para .txt no avisa"
+        );
     }
 }

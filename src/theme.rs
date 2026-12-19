@@ -1,13 +1,12 @@
 use ratatui::style::{Color, Modifier, Style};
 
-const BLACK: Color = Color::Rgb(0, 0, 0);
+const CANVAS: Color = Color::Rgb(10, 13, 18);
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
 }
 
-/// Paleta de la interfaz. El lienzo (`bg` y `bar_bg`) es negro en todos los temas;
-/// lo que cambia es el acento, la línea actual y la selección.
+/// Paleta de la interfaz: lienzo oscuro, superficies elevadas y acentos configurables.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub id: &'static str,
@@ -21,6 +20,7 @@ pub struct Theme {
     pub warn: Color,
     pub ok: Color,
     pub bg: Color,
+    pub panel_bg: Color,
     pub bar_bg: Color,
     pub bar_fg: Color,
     pub line_bg: Color,
@@ -47,8 +47,9 @@ const fn theme(
         accent_alt,
         warn: rgb(240, 196, 96),
         ok: rgb(126, 214, 140),
-        bg: BLACK,
-        bar_bg: BLACK,
+        bg: CANVAS,
+        panel_bg: rgb(17, 22, 30),
+        bar_bg: rgb(24, 30, 40),
         bar_fg: rgb(230, 230, 230),
         line_bg,
         select_bg,
@@ -131,13 +132,17 @@ impl Theme {
     }
 
     pub fn surface(&self) -> Style {
+        Style::default().fg(self.fg).bg(self.panel_bg)
+    }
+
+    pub fn canvas(&self) -> Style {
         Style::default().fg(self.fg).bg(self.bg)
     }
 
     pub fn title_bar(&self) -> Style {
         Style::default()
-            .fg(self.accent_alt)
-            .bg(self.bar_bg)
+            .fg(self.bg)
+            .bg(self.accent)
             .add_modifier(Modifier::BOLD)
     }
 
@@ -155,44 +160,46 @@ impl Theme {
     pub fn border_active(&self) -> Style {
         Style::default()
             .fg(self.accent)
-            .bg(self.bg)
+            .bg(self.panel_bg)
             .add_modifier(Modifier::BOLD)
     }
 
     pub fn border_inactive(&self) -> Style {
-        Style::default().fg(self.fg_dim).bg(self.bg)
+        Style::default().fg(self.fg_dim).bg(self.panel_bg)
     }
 
     pub fn title_active(&self) -> Style {
         Style::default()
             .fg(self.accent_alt)
-            .bg(self.bg)
+            .bg(self.panel_bg)
             .add_modifier(Modifier::BOLD)
     }
 
     pub fn title_inactive(&self) -> Style {
-        Style::default().fg(self.fg).bg(self.bg)
+        Style::default().fg(self.fg).bg(self.panel_bg)
     }
 
     pub fn muted(&self) -> Style {
-        Style::default().fg(self.fg_dim).bg(self.bg)
+        Style::default().fg(self.fg_dim).bg(self.panel_bg)
     }
 
     pub fn body(&self) -> Style {
-        Style::default().fg(self.fg_bright).bg(self.bg)
+        Style::default().fg(self.fg_bright).bg(self.panel_bg)
     }
 
     /// Fila elegida en una lista: fondo de acento y texto oscuro, bien visible.
     pub fn selected(&self) -> Style {
         Style::default()
-            .fg(self.bg)
+            .fg(self.panel_bg)
             .bg(self.accent)
             .add_modifier(Modifier::BOLD)
     }
 
     /// Texto seleccionado en el editor: fondo claro que deja ver los colores del código.
     pub fn text_selection(&self) -> Style {
-        Style::default().bg(self.select_bg).add_modifier(Modifier::BOLD)
+        Style::default()
+            .bg(self.select_bg)
+            .add_modifier(Modifier::BOLD)
     }
 }
 
@@ -201,12 +208,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_theme_is_black_and_unique() {
+    fn every_theme_uses_layered_dark_surfaces_and_unique_ids() {
         let mut ids = std::collections::HashSet::new();
         assert!(!THEMES.is_empty());
         for t in THEMES {
-            assert_eq!(t.bg, BLACK, "{}", t.id);
-            assert_eq!(t.bar_bg, BLACK, "{}", t.id);
+            assert_eq!(t.bg, CANVAS, "{}", t.id);
+            assert_ne!(t.bg, t.panel_bg, "{}", t.id);
+            assert_ne!(t.panel_bg, t.bar_bg, "{}", t.id);
             assert!(ids.insert(t.id), "id repetido: {}", t.id);
             assert!(ids.insert(t.name), "nombre repetido: {}", t.name);
         }

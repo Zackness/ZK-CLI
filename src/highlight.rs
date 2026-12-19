@@ -106,7 +106,11 @@ pub fn detect_lang(path: &Path) -> Lang {
 }
 
 fn convert(st: SStyle) -> RStyle {
-    let mut s = RStyle::default().fg(Color::Rgb(st.foreground.r, st.foreground.g, st.foreground.b));
+    let mut s = RStyle::default().fg(Color::Rgb(
+        st.foreground.r,
+        st.foreground.g,
+        st.foreground.b,
+    ));
     if st.font_style.contains(FontStyle::BOLD) {
         s = s.add_modifier(Modifier::BOLD);
     }
@@ -228,7 +232,9 @@ fn step(lang: Lang, cp: &mut Checkpoint, raw: &str, h: &Highlighter, ss: &Syntax
         Lang::Single(_) => hl_line(cp, raw, h, ss),
         Lang::Astro { ts, html } => {
             let trimmed = raw.trim();
-            let delim = RStyle::default().fg(Color::Magenta).add_modifier(Modifier::BOLD);
+            let delim = RStyle::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD);
             match cp.fm {
                 0 => {
                     if trimmed.is_empty() {
@@ -299,10 +305,34 @@ mod tests {
     #[test]
     fn detects_popular_languages() {
         for f in [
-            "a.rs", "a.tsx", "a.jsx", "a.ts", "a.js", "a.mjs", "a.html", "a.css", "a.scss",
-            "a.json", "a.py", "a.go", "a.c", "a.cpp", "a.java", "a.vue", "a.svelte", "a.md",
-            "a.mdx", "a.toml", "a.yml", "a.sh", "a.sql", "a.php", "a.rb", "a.astro",
-            "Dockerfile", "Makefile",
+            "a.rs",
+            "a.tsx",
+            "a.jsx",
+            "a.ts",
+            "a.js",
+            "a.mjs",
+            "a.html",
+            "a.css",
+            "a.scss",
+            "a.json",
+            "a.py",
+            "a.go",
+            "a.c",
+            "a.cpp",
+            "a.java",
+            "a.vue",
+            "a.svelte",
+            "a.md",
+            "a.mdx",
+            "a.toml",
+            "a.yml",
+            "a.sh",
+            "a.sql",
+            "a.php",
+            "a.rb",
+            "a.astro",
+            "Dockerfile",
+            "Makefile",
         ] {
             assert!(
                 !matches!(detect_lang(Path::new(f)), Lang::Plain),
@@ -314,7 +344,12 @@ mod tests {
     #[test]
     fn rust_has_colors() {
         let l = detect_lang(Path::new("m.rs"));
-        assert!(colors(l, "fn main() {\n    let x: u32 = 5; // hi\n    println!(\"a\");\n}") >= 4);
+        assert!(
+            colors(
+                l,
+                "fn main() {\n    let x: u32 = 5; // hi\n    println!(\"a\");\n}"
+            ) >= 4
+        );
     }
 
     #[test]
@@ -334,7 +369,17 @@ mod tests {
 
     #[test]
     fn css_html_have_colors() {
-        assert!(colors(detect_lang(Path::new("a.css")), "a { color: #fff; margin: 0 }") >= 3);
-        assert!(colors(detect_lang(Path::new("a.html")), "<div class=\"x\">hi</div>") >= 3);
+        assert!(
+            colors(
+                detect_lang(Path::new("a.css")),
+                "a { color: #fff; margin: 0 }"
+            ) >= 3
+        );
+        assert!(
+            colors(
+                detect_lang(Path::new("a.html")),
+                "<div class=\"x\">hi</div>"
+            ) >= 3
+        );
     }
 }

@@ -93,12 +93,21 @@ fn junie_models() -> Vec<String> {
 }
 
 fn choice(label: &str, response: Value) -> Choice {
-    Choice { label: label.to_owned(), response, ..Default::default() }
+    Choice {
+        label: label.to_owned(),
+        response,
+        ..Default::default()
+    }
 }
 
 /// Opción que toma el texto escrito por el usuario.
 fn text_choice(label: &str, response: Value) -> Choice {
-    Choice { label: label.to_owned(), response, text: true, ..Default::default() }
+    Choice {
+        label: label.to_owned(),
+        response,
+        text: true,
+        ..Default::default()
+    }
 }
 
 /// Un campo de una pregunta en varios pasos (requestUserInput o formulario MCP).
@@ -150,6 +159,7 @@ pub(super) struct Engine<'a> {
     models: Option<Vec<String>>,
     pub usage: super::Usage,
     multi: Option<Multi>,
+    mcp_servers: Vec<Value>,
 }
 impl<'a> Engine<'a> {
     pub fn new(
@@ -178,7 +188,11 @@ impl<'a> Engine<'a> {
             models: None,
             usage: Default::default(),
             multi: None,
+            mcp_servers: Vec::new(),
         }
+    }
+    pub fn set_mcp_servers(&mut self, servers: Vec<Value>) {
+        self.mcp_servers = servers;
     }
     pub fn first(&self) -> Value {
         match self.mode {
@@ -245,7 +259,9 @@ impl<'a> Engine<'a> {
             return None;
         }
         let model = models.remove(0);
-        self.status(&format!("Junie no tenía modelo para este chat; usando {model}"));
+        self.status(&format!(
+            "Junie no tenía modelo para este chat; usando {model}"
+        ));
         Some(rpc(
             5,
             "session/set_model",
@@ -310,8 +326,21 @@ impl<'a> Engine<'a> {
         self.ask_full(id, header, title, choices, false);
     }
 
-    fn ask_full(&self, id: &Value, header: String, title: String, choices: Vec<Choice>, secret: bool) {
-        let _ = self.ui.send(Event::Question(Question { id: id.clone(), header, title, choices, secret }));
+    fn ask_full(
+        &self,
+        id: &Value,
+        header: String,
+        title: String,
+        choices: Vec<Choice>,
+        secret: bool,
+    ) {
+        let _ = self.ui.send(Event::Question(Question {
+            id: id.clone(),
+            header,
+            title,
+            choices,
+            secret,
+        }));
     }
 
     /// Respuesta del usuario: si es de una pregunta en varios pasos, se guarda y se
@@ -321,19 +350,36 @@ impl<'a> Engine<'a> {
         if !is_field {
             return vec![v];
         }
-        let Some(mut m) = self.multi.take() else { return vec![] };
+        let Some(mut m) = self.multi.take() else {
+            return vec![];
+        };
         if v.get("zk_cancel").is_some() {
             return vec![match m.kind {
                 MultiKind::Form => answer(&m.id, json!({"action":"cancel"})),
-                MultiKind::UserInput => json!({"jsonrpc":"2.0","id":m.id,"error":{"code":-32000,"message":"El usuario canceló la pregunta"}}),
+                MultiKind::UserInput => {
+                    json!({"jsonrpc":"2.0","id":m.id,"error":{"code":-32000,"message":"El usuario canceló la pregunta"}})
+                }
             }];
         }
         let f = m.fields[m.at].clone();
         let raw = v["zk_field"].clone();
         let value = match (&raw, f.kind.as_str()) {
-            (Value::String(t), "number") => t.trim().replace(',', ".").parse::<f64>().map(|n| json!(n)).unwrap_or(raw.clone()),
-            (Value::String(t), "integer") => t.trim().parse::<i64>().map(|n| json!(n)).unwrap_or(raw.clone()),
-            (Value::String(t), "array") => json!(t.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>()),
+            (Value::String(t), "number") => t
+                .trim()
+                .replace(',', ".")
+                .parse::<f64>()
+                .map(|n| json!(n))
+                .unwrap_or(raw.clone()),
+            (Value::String(t), "integer") => t
+                .trim()
+                .parse::<i64>()
+                .map(|n| json!(n))
+                .unwrap_or(raw.clone()),
+            (Value::String(t), "array") => json!(t
+                .split(',')
+                .map(|x| x.trim())
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()),
             _ => raw.clone(),
         };
         m.answers.insert(f.key.clone(), value);
@@ -344,7 +390,10 @@ impl<'a> Engine<'a> {
             return vec![];
         }
         vec![match m.kind {
-            MultiKind::Form => answer(&m.id, json!({"action":"accept","content":Value::Object(m.answers)})),
+            MultiKind::Form => answer(
+                &m.id,
+                json!({"action":"accept","content":Value::Object(m.answers)}),
+            ),
             MultiKind::UserInput => {
                 let answers: serde_json::Map<String, Value> = m
                     .answers
@@ -364,24 +413,52 @@ impl<'a> Engine<'a> {
 
     fn ask_field(&self, m: &Multi) {
         let f = &m.fields[m.at];
-        let step = if m.fields.len() > 1 { format!(" ({} de {})", m.at + 1, m.fields.len()) } else { String::new() };
+        let step = if m.fields.len() > 1 {
+            format!(" ({} de {})", m.at + 1, m.fields.len())
+        } else {
+            String::new()
+        };
         let mut body = String::new();
         if m.at == 0 && !m.intro.is_empty() {
             body.push_str(&m.intro);
             body.push_str("\n\n");
         }
         body.push_str(&f.prompt);
-        let mut choices: Vec<Choice> = f.options.iter().map(|(l, v)| choice(l, json!({"zk_field": v}))).collect();
+        let mut choices: Vec<Choice> = f
+            .options
+            .iter()
+            .map(|(l, v)| choice(l, json!({"zk_field": v})))
+            .collect();
         if f.text {
-            let label = if f.options.is_empty() { "Escribe tu respuesta" } else { "Otra: escríbela" };
+            let label = if f.options.is_empty() {
+                "Escribe tu respuesta"
+            } else {
+                "Otra: escríbela"
+            };
             choices.push(text_choice(label, json!({"zk_field": super::TEXT_SLOT})));
         }
         choices.push(choice("Cancelar", json!({"zk_cancel": true})));
-        let header = if f.header.is_empty() { format!("{} te pregunta{step}", self.agent()) } else { format!("{}{step}", f.header) };
-        self.ask_full(&json!(format!("zk-field-{}", m.at)), header, body, choices, f.secret);
+        let header = if f.header.is_empty() {
+            format!("{} te pregunta{step}", self.agent())
+        } else {
+            format!("{}{step}", f.header)
+        };
+        self.ask_full(
+            &json!(format!("zk-field-{}", m.at)),
+            header,
+            body,
+            choices,
+            f.secret,
+        );
     }
 
-    fn start_multi(&mut self, id: &Value, kind: MultiKind, intro: String, fields: Vec<Field>) -> Vec<Value> {
+    fn start_multi(
+        &mut self,
+        id: &Value,
+        kind: MultiKind,
+        intro: String,
+        fields: Vec<Field>,
+    ) -> Vec<Value> {
         if fields.is_empty() {
             // Nada que preguntar: se acepta (formulario vacío) o se responde vacío.
             return vec![match kind {
@@ -389,7 +466,14 @@ impl<'a> Engine<'a> {
                 MultiKind::UserInput => answer(id, json!({"answers":{}})),
             }];
         }
-        let m = Multi { id: id.clone(), kind, intro, fields, answers: Default::default(), at: 0 };
+        let m = Multi {
+            id: id.clone(),
+            kind,
+            intro,
+            fields,
+            answers: Default::default(),
+            at: 0,
+        };
         self.ask_field(&m);
         self.multi = Some(m);
         vec![]
@@ -408,8 +492,8 @@ impl<'a> Engine<'a> {
             return self.notify(m, p);
         }
         if let Some(e) = v.get("error") {
-            let no_model = e.pointer("/data/reason").and_then(Value::as_str)
-                == Some("model_not_available");
+            let no_model =
+                e.pointer("/data/reason").and_then(Value::as_str) == Some("model_not_available");
             if (id.as_i64() == Some(3) && no_model) || id.as_i64() == Some(5) {
                 if let Some(next) = self.next_model() {
                     return Ok(vec![next]);
@@ -472,7 +556,7 @@ impl<'a> Engine<'a> {
                             ))
                         })
                         .collect();
-                    args["mcpServers"] = json!([]);
+                    args["mcpServers"] = json!(self.mcp_servers);
                     if let Some(s) = &self.session {
                         args["sessionId"] = json!(s);
                         if r.pointer("/agentCapabilities/sessionCapabilities/resume")
@@ -554,11 +638,16 @@ impl<'a> Engine<'a> {
                         self.status(title);
                         self.auth_notice(title);
                         if let Some(items) = u["content"].as_array() {
+                            let mut output = Vec::new();
                             for c in items {
-                                let s = field(&c["content"], "text");
-                                self.auth_notice(s);
-                                let tail: Vec<_> = s.lines().rev().take(4).collect();
-                                self.status(&tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+                                let text = field(&c["content"], "text");
+                                if !text.is_empty() {
+                                    self.auth_notice(text);
+                                    output.push(text);
+                                }
+                            }
+                            if !output.is_empty() {
+                                let _ = self.ui.send(Event::Snapshot(output.join("\n")));
                             }
                         }
                     }
@@ -585,11 +674,13 @@ impl<'a> Engine<'a> {
                         let label = format!("{} · {}", field(item, "server"), field(item, "tool"));
                         self.step(field(item, "id"), &label);
                     }
-                    "commandExecution" => self.status(&format!(
-                        "Terminal · {} · {}",
-                        field(item, "command"),
-                        field(item, "status")
-                    )),
+                    "commandExecution" => {
+                        let output = field(item, "aggregatedOutput");
+                        if !output.is_empty() {
+                            let _ = self.ui.send(Event::Snapshot(output.into()));
+                        }
+                        self.status(&format!("Terminal · {}", field(item, "status")));
+                    }
                     "mcpToolCall" => self.status(&format!(
                         "{} · {}",
                         field(item, "server"),
@@ -614,10 +705,18 @@ impl<'a> Engine<'a> {
                     _ => {}
                 }
             }
-            "item/commandExecution/outputDelta" => self.status(field(p, "delta").trim_end()),
+            "item/commandExecution/outputDelta" => {
+                let _ = self
+                    .ui
+                    .send(Event::Output(field(p, "delta").as_bytes().to_vec()));
+            }
             "thread/tokenUsage/updated" => {
                 let tu = &p["tokenUsage"];
-                let last = if tu["last"].is_object() { &tu["last"] } else { &tu["total"] };
+                let last = if tu["last"].is_object() {
+                    &tu["last"]
+                } else {
+                    &tu["total"]
+                };
                 let n = |k: &str| last[k].as_u64().unwrap_or(0);
                 self.usage.input += n("inputTokens");
                 self.usage.output += n("outputTokens") + n("reasoningOutputTokens");
@@ -662,7 +761,10 @@ impl<'a> Engine<'a> {
                 let tool = &p["toolCall"];
                 let mut title = field(tool, "title").to_owned();
                 if let Some(cmd) = tool.pointer("/rawInput/command") {
-                    let cmd = cmd.as_str().map(str::to_owned).unwrap_or_else(|| cmd.to_string());
+                    let cmd = cmd
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| cmd.to_string());
                     title.push_str(&format!("\n{cmd}"));
                 } else if !tool["rawInput"].is_null() {
                     title.push_str(&format!("\n{}", tool["rawInput"]));
@@ -678,7 +780,10 @@ impl<'a> Engine<'a> {
                 if !field(p, "reason").is_empty() {
                     body.push_str(&format!("\nMotivo: {}", field(p, "reason")));
                 }
-                if let Some(host) = p.pointer("/networkApprovalContext/host").and_then(Value::as_str) {
+                if let Some(host) = p
+                    .pointer("/networkApprovalContext/host")
+                    .and_then(Value::as_str)
+                {
                     body.push_str(&format!("\nNecesita internet: {host}"));
                 }
                 let d = |x: Value| answer(id, json!({"decision": x}));
@@ -688,7 +793,10 @@ impl<'a> Engine<'a> {
                     body,
                     vec![
                         choice("Permitir una vez", d(json!("accept"))),
-                        choice("Permitir siempre en esta sesión", d(json!("acceptForSession"))),
+                        choice(
+                            "Permitir siempre en esta sesión",
+                            d(json!("acceptForSession")),
+                        ),
                         choice("No permitir (el agente sigue)", d(json!("decline"))),
                         choice("No permitir y detener el turno", d(json!("cancel"))),
                     ],
@@ -728,15 +836,30 @@ impl<'a> Engine<'a> {
             "execCommandApproval" | "applyPatchApproval" => {
                 let patch = m == "applyPatchApproval";
                 let mut body = if patch {
-                    p["fileChanges"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default()
+                    p["fileChanges"]
+                        .as_object()
+                        .map(|o| o.keys().cloned().collect::<Vec<_>>().join("\n"))
+                        .unwrap_or_default()
                 } else {
-                    p["command"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+                    p["command"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default()
                 };
                 if !field(p, "reason").is_empty() {
                     body.push_str(&format!("\nMotivo: {}", field(p, "reason")));
                 }
                 let d = |x: &str| answer(id, json!({"decision": x}));
-                let header = if patch { format!("{agent} quiere modificar archivos") } else { format!("{agent} quiere ejecutar un comando") };
+                let header = if patch {
+                    format!("{agent} quiere modificar archivos")
+                } else {
+                    format!("{agent} quiere ejecutar un comando")
+                };
                 self.ask_full(
                     id,
                     header,
@@ -760,8 +883,14 @@ impl<'a> Engine<'a> {
                     format!("{agent} pide más permisos"),
                     body,
                     vec![
-                        choice("Permitir en este turno", answer(id, json!({"permissions":p["permissions"],"scope":"turn"}))),
-                        choice("No permitir", answer(id, json!({"permissions":{},"scope":"turn"}))),
+                        choice(
+                            "Permitir en este turno",
+                            answer(id, json!({"permissions":p["permissions"],"scope":"turn"})),
+                        ),
+                        choice(
+                            "No permitir",
+                            answer(id, json!({"permissions":{},"scope":"turn"})),
+                        ),
                     ],
                     false,
                 );
@@ -780,7 +909,11 @@ impl<'a> Engine<'a> {
                             .map(|o| {
                                 let label = field(o, "label").to_owned();
                                 let desc = field(o, "description");
-                                let shown = if desc.is_empty() { label.clone() } else { format!("{label} — {desc}") };
+                                let shown = if desc.is_empty() {
+                                    label.clone()
+                                } else {
+                                    format!("{label} — {desc}")
+                                };
                                 (shown, json!(label))
                             })
                             .collect();
@@ -804,19 +937,31 @@ impl<'a> Engine<'a> {
                 if field(p, "mode") == "url" || !url.is_empty() {
                     let mut choices = vec![];
                     if super::browser_url(url) {
-                        let mut open = choice("Abrir el enlace en mi navegador", answer(id, json!({"action":"accept"})));
+                        let mut open = choice(
+                            "Abrir el enlace en mi navegador",
+                            answer(id, json!({"action":"accept"})),
+                        );
                         open.open_url = Some(url.to_owned());
                         choices.push(open);
                         choices.push(choice("Ya lo abrí", answer(id, json!({"action":"accept"}))));
                     }
                     choices.push(choice("No", answer(id, json!({"action":"decline"}))));
-                    let header = if server.is_empty() { format!("{agent} pide abrir un enlace") } else { format!("{server} pide abrir un enlace") };
+                    let header = if server.is_empty() {
+                        format!("{agent} pide abrir un enlace")
+                    } else {
+                        format!("{server} pide abrir un enlace")
+                    };
                     self.ask_full(id, header, format!("{msg}\n{url}"), choices, false);
                     return Ok(vec![]);
                 }
                 // Formulario: un campo por paso.
                 let schema = &p["requestedSchema"];
-                let required: Vec<&str> = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let required: Vec<&str> = schema["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
                 let fields: Vec<Field> = schema["properties"]
                     .as_object()
                     .into_iter()
@@ -827,7 +972,12 @@ impl<'a> Engine<'a> {
                         if let Some(e) = prop["enum"].as_array() {
                             let names = prop["enumNames"].as_array();
                             for (i, v) in e.iter().enumerate() {
-                                let label = names.and_then(|n| n.get(i)).and_then(Value::as_str).or(v.as_str()).unwrap_or("").to_owned();
+                                let label = names
+                                    .and_then(|n| n.get(i))
+                                    .and_then(Value::as_str)
+                                    .or(v.as_str())
+                                    .unwrap_or("")
+                                    .to_owned();
                                 options.push((label, v.clone()));
                             }
                         }
@@ -847,7 +997,11 @@ impl<'a> Engine<'a> {
                         }
                         Field {
                             key: key.clone(),
-                            header: if server.is_empty() { String::new() } else { format!("{server} pide datos") },
+                            header: if server.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{server} pide datos")
+                            },
                             prompt,
                             text: options.is_empty(),
                             secret: prop["format"] == "password" || prop["writeOnly"] == true,
@@ -862,7 +1016,9 @@ impl<'a> Engine<'a> {
                 return Ok(self.start_multi(id, MultiKind::Form, msg.to_owned(), fields));
             }
             _ => {
-                self.status(&format!("{agent} pidió algo que zk aún no maneja ({m}). Ctrl+O abre su terminal."));
+                self.status(&format!(
+                    "{agent} pidió algo que zk aún no maneja ({m}). Ctrl+O abre su terminal."
+                ));
                 return Ok(vec![
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported client method"}}),
                 ]);
@@ -895,6 +1051,15 @@ impl<'a> Engine<'a> {
                     _ => {}
                 }
             }
+            "user" => {
+                for block in v["message"]["content"].as_array().into_iter().flatten() {
+                    if field(block, "type") == "tool_result" {
+                        if let Some(text) = block["content"].as_str() {
+                            let _ = self.ui.send(Event::Snapshot(text.to_owned()));
+                        }
+                    }
+                }
+            }
             "assistant" if !self.claude_partial => {
                 for c in v["message"]["content"].as_array().into_iter().flatten() {
                     if field(c, "type") == "text" {
@@ -908,7 +1073,11 @@ impl<'a> Engine<'a> {
                 let reply = |behavior: Value| json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":behavior}});
                 if field(req, "subtype") == "can_use_tool" {
                     let input = &req["input"];
-                    let body = input["command"].as_str().or(input["file_path"].as_str()).map(str::to_owned).unwrap_or_else(|| input.to_string());
+                    let body = input["command"]
+                        .as_str()
+                        .or(input["file_path"].as_str())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| input.to_string());
                     self.ask_full(
                         id,
                         format!("Claude quiere usar {}", field(req, "tool_name")),
@@ -939,7 +1108,9 @@ impl<'a> Engine<'a> {
             "result" => {
                 let u = &v["usage"];
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
-                self.usage.input = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+                self.usage.input = n("input_tokens")
+                    + n("cache_read_input_tokens")
+                    + n("cache_creation_input_tokens");
                 self.usage.output = n("output_tokens");
                 self.usage.cost = v["total_cost_usd"].as_f64();
                 let s = field(v, "result");

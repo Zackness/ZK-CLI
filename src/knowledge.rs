@@ -25,14 +25,26 @@ const MAX_CHUNKS: usize = 2500;
 const MAX_FILES: usize = 4000;
 
 const SKIP_DIRS: &[&str] = &[
-    ".git", "target", "node_modules", "dist", "build", ".zk", "vendor", "__pycache__", ".next",
-    "coverage", "venv", ".venv", ".idea", ".vscode",
+    ".git",
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    ".zk",
+    "vendor",
+    "__pycache__",
+    ".next",
+    "coverage",
+    "venv",
+    ".venv",
+    ".idea",
+    ".vscode",
 ];
 
 const EXTS: &[&str] = &[
     "rs", "toml", "md", "py", "js", "jsx", "ts", "tsx", "go", "java", "kt", "c", "h", "cpp", "hpp",
-    "css", "scss", "html", "vue", "svelte", "astro", "sh", "sql", "rb", "php", "swift", "cs", "json",
-    "yml", "yaml", "xml",
+    "css", "scss", "html", "vue", "svelte", "astro", "sh", "sql", "rb", "php", "swift", "cs",
+    "json", "yml", "yaml", "xml",
 ];
 
 pub struct Hit {
@@ -59,7 +71,8 @@ pub fn refresh(store: &Store, root: &Path) -> Result<usize, String> {
 #[cfg(test)]
 pub fn search(db: &Path, ws: i64, query: &str, limit: usize) -> Result<Vec<Hit>, String> {
     let conn = Connection::open(db).map_err(|e| e.to_string())?;
-    conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
     rank(&conn, ws, query, limit)
 }
 
@@ -79,7 +92,13 @@ pub fn print_search(root: &Path, query: &str) -> Result<(), String> {
     }
     for h in &hits {
         let body: String = h.text.chars().take(700).collect();
-        println!("--- {}:{}-{}  ({:.0}%)", h.path, h.start, h.end, h.score * 100.0);
+        println!(
+            "--- {}:{}-{}  ({:.0}%)",
+            h.path,
+            h.start,
+            h.end,
+            h.score * 100.0
+        );
         println!("{body}");
         println!();
     }
@@ -89,9 +108,7 @@ pub fn print_search(root: &Path, query: &str) -> Result<(), String> {
 /// Búsqueda sobre `.zk/search.tsv`. No abre SQLite.
 pub fn search_local(root: &Path, query: &str, limit: usize) -> Result<Vec<Hit>, String> {
     let path = root.join(".zk").join("search.tsv");
-    let data = fs::read_to_string(&path).map_err(|_| {
-        "falta .zk/search.tsv".to_string()
-    })?;
+    let data = fs::read_to_string(&path).map_err(|_| "falta .zk/search.tsv".to_string())?;
     let q = embed(query);
     if q.iter().all(|x| *x == 0.0) {
         return Ok(Vec::new());
@@ -103,8 +120,12 @@ pub fn search_local(root: &Path, query: &str, limit: usize) -> Result<Vec<Hit>, 
         }
         let mut parts = line.splitn(4, '\t');
         let Some(path) = parts.next() else { continue };
-        let Some(start) = parts.next().and_then(|s| s.parse::<i64>().ok()) else { continue };
-        let Some(end) = parts.next().and_then(|s| s.parse::<i64>().ok()) else { continue };
+        let Some(start) = parts.next().and_then(|s| s.parse::<i64>().ok()) else {
+            continue;
+        };
+        let Some(end) = parts.next().and_then(|s| s.parse::<i64>().ok()) else {
+            continue;
+        };
         let Some(raw) = parts.next() else { continue };
         let text = unescape_text(raw);
         let vec = embed(&text);
@@ -112,9 +133,19 @@ pub fn search_local(root: &Path, query: &str, limit: usize) -> Result<Vec<Hit>, 
         if score <= 0.0 {
             continue;
         }
-        hits.push(Hit { path: path.to_string(), start, end, text, score });
+        hits.push(Hit {
+            path: path.to_string(),
+            start,
+            end,
+            text,
+            score,
+        });
     }
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     hits.truncate(limit);
     Ok(hits)
 }
@@ -162,9 +193,19 @@ fn rank(conn: &Connection, ws: i64, query: &str, limit: usize) -> Result<Vec<Hit
         if score <= 0.0 {
             continue;
         }
-        hits.push(Hit { path, start, end, text, score });
+        hits.push(Hit {
+            path,
+            start,
+            end,
+            text,
+            score,
+        });
     }
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     hits.truncate(limit);
     Ok(hits)
 }
@@ -176,7 +217,9 @@ fn index_conn(conn: &Connection, ws: i64, root: &Path) -> Result<usize, String> 
             .prepare("SELECT path, mtime FROM kb_files WHERE ws = ?1")
             .map_err(|e| e.to_string())?;
         let rows = st
-            .query_map(params![ws], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .query_map(params![ws], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (p, m) = row.map_err(|e| e.to_string())?;
@@ -190,10 +233,16 @@ fn index_conn(conn: &Connection, ws: i64, root: &Path) -> Result<usize, String> 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     for (path, _) in &known {
         if !seen.contains(path) {
-            tx.execute("DELETE FROM kb_chunks WHERE ws = ?1 AND path = ?2", params![ws, path])
-                .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM kb_files WHERE ws = ?1 AND path = ?2", params![ws, path])
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM kb_chunks WHERE ws = ?1 AND path = ?2",
+                params![ws, path],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM kb_files WHERE ws = ?1 AND path = ?2",
+                params![ws, path],
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
 
@@ -202,8 +251,11 @@ fn index_conn(conn: &Connection, ws: i64, root: &Path) -> Result<usize, String> 
         if known.get(rel) == Some(mtime) {
             continue;
         }
-        tx.execute("DELETE FROM kb_chunks WHERE ws = ?1 AND path = ?2", params![ws, rel])
-            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM kb_chunks WHERE ws = ?1 AND path = ?2",
+            params![ws, rel],
+        )
+        .map_err(|e| e.to_string())?;
         let abs = root.join(rel);
         let text = fs::read_to_string(&abs).unwrap_or_default();
         if text.contains('\0') {
@@ -236,9 +288,13 @@ fn index_conn(conn: &Connection, ws: i64, root: &Path) -> Result<usize, String> 
 }
 
 fn count_chunks(conn: &Connection, ws: i64) -> Result<usize, String> {
-    conn.query_row("SELECT COUNT(*) FROM kb_chunks WHERE ws = ?1", params![ws], |r| r.get::<_, i64>(0))
-        .map(|n| n as usize)
-        .map_err(|e| e.to_string())
+    conn.query_row(
+        "SELECT COUNT(*) FROM kb_chunks WHERE ws = ?1",
+        params![ws],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n as usize)
+    .map_err(|e| e.to_string())
 }
 
 fn collect_files(root: &Path) -> Vec<(String, i64)> {
@@ -277,7 +333,9 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, i64)>) {
         if meta.len() > 200_000 {
             continue;
         }
-        let Ok(rel) = path.strip_prefix(root) else { continue };
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
         let rel = rel.to_string_lossy().replace('\\', "/");
         let mtime = meta
             .modified()
@@ -448,7 +506,9 @@ fn write_index_md(root: &Path, conn: &Connection, ws: i64) -> Result<(), String>
         let mut st = conn
             .prepare("SELECT DISTINCT path FROM kb_chunks WHERE ws = ?1 ORDER BY path LIMIT 180")
             .map_err(|e| e.to_string())?;
-        let rows = st.query_map(params![ws], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        let rows = st
+            .query_map(params![ws], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
         for row in rows {
             files.push(row.map_err(|e| e.to_string())?);
         }
@@ -508,7 +568,10 @@ fn field(s: &str) -> String {
 }
 
 fn escape_text(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\t', " ").replace('\r', "").replace('\n', "\\n")
+    s.replace('\\', "\\\\")
+        .replace('\t', " ")
+        .replace('\r', "")
+        .replace('\n', "\\n")
 }
 
 fn unescape_text(s: &str) -> String {
@@ -539,14 +602,19 @@ mod tests {
 
     #[test]
     fn search_finds_the_file_that_mentions_the_token() {
-        let dir = std::env::temp_dir().join(format!(
-            "zk-kb-{}-{}",
-            std::process::id(),
-            new_session_id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("zk-kb-{}-{}", std::process::id(), new_session_id()));
         fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("src/alpha.rs"), "pub fn zxqtokenalpha() { /* handler */ }\n").unwrap();
-        fs::write(dir.join("src/beta.rs"), "pub fn widget() { let color = 1; }\n").unwrap();
+        fs::write(
+            dir.join("src/alpha.rs"),
+            "pub fn zxqtokenalpha() { /* handler */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/beta.rs"),
+            "pub fn widget() { let color = 1; }\n",
+        )
+        .unwrap();
         let db = dir.join("zk.db");
         let store = Store::open_at(&db, &dir).unwrap();
         let n = refresh(&store, &dir).unwrap();
@@ -561,7 +629,11 @@ mod tests {
         assert!(dir.join(".zk/INDEX.md").is_file());
         assert!(dir.join("CLAUDE.md").is_file());
         let local = search_local(&dir, "zxqtokenalpha", 3).unwrap();
-        assert!(local[0].path.ends_with("alpha.rs"), "el índice local eligió {:?}", local[0].path);
+        assert!(
+            local[0].path.ends_with("alpha.rs"),
+            "el índice local eligió {:?}",
+            local[0].path
+        );
         // La segunda pasada no duplica.
         let again = refresh(&store, &dir).unwrap();
         assert_eq!(again, n);
@@ -572,7 +644,13 @@ mod tests {
     fn camel_and_snake_case_share_tokens() {
         let a = tokens("loadComposer");
         let b = tokens("load_composer");
-        assert!(a.contains(&"load".into()) && a.contains(&"composer".into()), "{a:?}");
-        assert!(b.contains(&"load".into()) && b.contains(&"composer".into()), "{b:?}");
+        assert!(
+            a.contains(&"load".into()) && a.contains(&"composer".into()),
+            "{a:?}"
+        );
+        assert!(
+            b.contains(&"load".into()) && b.contains(&"composer".into()),
+            "{b:?}"
+        );
     }
 }
