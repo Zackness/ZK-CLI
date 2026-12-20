@@ -1045,7 +1045,7 @@ mod unix {
     }
 
     fn gateway() -> io::Result<()> {
-        let socket = UnixStream::connect(keeper_socket_path())?;
+        let socket = UnixStream::connect(socket_path())?;
         let mut to_socket = socket.try_clone()?;
         thread::spawn(move || {
             let mut input = io::stdin();

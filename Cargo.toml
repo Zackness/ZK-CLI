@@ -1,6 +1,6 @@
 [package]
 name = "zk-terminal"
-version = "0.3.5"
+version = "0.3.6"
 edition = "2021"
 description = "IDE de terminal y orquestador de agentes de IA con revisión segura y ejecución distribuida por SSH"
 license = "PolyForm-Noncommercial-1.0.0"
