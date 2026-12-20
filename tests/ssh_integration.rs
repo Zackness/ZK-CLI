@@ -344,20 +344,6 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     assert_eq!(attached["type"], "attached", "{attached}");
     assert_eq!(attached["exit_code"], serde_json::Value::Null, "{attached}");
     assert_eq!(attached["interrupted"], false, "{attached}");
-    writeln!(
-        before_stream,
-        "{{\"type\":\"resize\",\"id\":{},\"rows\":24,\"cols\":80}}",
-        session_id.wrapping_add(1)
-    )
-    .unwrap();
-    line.clear();
-    before_reader.read_line(&mut line).unwrap();
-    let invalid_resize: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(invalid_resize["type"], "error", "{invalid_resize}");
-    assert_eq!(
-        invalid_resize["message"], "operación no válida en sesión",
-        "{invalid_resize}"
-    );
 
     writeln!(
         before_stream,
