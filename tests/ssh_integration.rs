@@ -335,6 +335,8 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     before_reader.read_line(&mut line).unwrap();
     let attached: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(attached["type"], "attached", "{attached}");
+    assert_eq!(attached["exit_code"], serde_json::Value::Null, "{attached}");
+    assert_eq!(attached["interrupted"], false, "{attached}");
     writeln!(
         before_stream,
         "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[98,101,102,111,114,101,10]}}"
