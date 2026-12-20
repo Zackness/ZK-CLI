@@ -40,7 +40,7 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Tests
         if: matrix.test
-        run: cargo test --locked
+        run: cargo test --locked -- --test-threads=1
       - name: Compilar
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Empaquetar
