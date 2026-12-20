@@ -644,6 +644,19 @@ mod unix {
         let Some(request) = read_message::<_, Request>(&mut reader)? else {
             return Ok(());
         };
+        let kind = match &request {
+            Request::Ping => "ping",
+            Request::Shutdown => "shutdown",
+            Request::List => "list",
+            Request::Create { .. } => "create",
+            Request::Recover { .. } => "recover",
+            Request::Kill { .. } => "kill",
+            Request::Attach { .. } => "attach",
+            Request::Input { .. } => "input",
+            Request::Resize { .. } => "resize",
+            Request::Detach => "detach",
+        };
+        trace_event(format!("serve-request type={kind}"));
         match request {
             Request::Ping => write_message(&mut writer, &Response::Ok),
             Request::Shutdown => {
@@ -669,7 +682,9 @@ mod unix {
                     Ok(session) => Response::Created { session },
                     Err(error) => response_error(error),
                 };
-                write_message(&mut writer, &response)
+                let result = write_message(&mut writer, &response);
+                trace_event(format!("serve-create-response success={}", result.is_ok()));
+                result
             }
             Request::Recover { id, rows, cols } => {
                 let response = match manager.recover(id, rows, cols) {
@@ -1104,8 +1119,16 @@ mod unix {
         let mut to_socket = socket.try_clone()?;
         thread::spawn(move || {
             let mut input = io::stdin();
-            let _ = io::copy(&mut input, &mut to_socket);
-            let _ = to_socket.shutdown(std::net::Shutdown::Write);
+            let result = io::copy(&mut input, &mut to_socket);
+            trace_event(format!(
+                "gateway-input result={:?}",
+                result.as_ref().map(|bytes| *bytes).map_err(io::Error::kind)
+            ));
+            let shutdown = to_socket.shutdown(std::net::Shutdown::Write);
+            trace_event(format!(
+                "gateway-input-shutdown success={}",
+                shutdown.is_ok()
+            ));
         });
         let mut socket = socket;
         let mut output = io::stdout();
@@ -1198,7 +1221,22 @@ mod unix {
         }
 
         fn send(&mut self, request: &Request) -> io::Result<()> {
-            write_message(&mut self.input, request)
+            let kind = match request {
+                Request::Ping => "ping",
+                Request::Shutdown => "shutdown",
+                Request::List => "list",
+                Request::Create { .. } => "create",
+                Request::Recover { .. } => "recover",
+                Request::Kill { .. } => "kill",
+                Request::Attach { .. } => "attach",
+                Request::Input { .. } => "input",
+                Request::Resize { .. } => "resize",
+                Request::Detach => "detach",
+            };
+            trace_event(format!("client-send type={kind}"));
+            let result = write_message(&mut self.input, request);
+            trace_event(format!("client-send success={}", result.is_ok()));
+            result
         }
 
         fn receive(&mut self) -> io::Result<Response> {
@@ -1206,7 +1244,12 @@ mod unix {
                 .output
                 .as_mut()
                 .ok_or_else(|| io::Error::other("el canal SSH ya está adjunto"))?;
-            read_message(output)?.ok_or_else(|| {
+            let response = read_message(output)?;
+            trace_event(format!(
+                "client-receive has_response={}",
+                response.is_some()
+            ));
+            response.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::UnexpectedEof, "se perdió la conexión SSH")
             })
         }
