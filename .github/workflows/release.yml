@@ -53,6 +53,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
+          overwrite_files: true
           files: |
             zk-terminal-${{ matrix.target }}.tar.gz
             zk-terminal-${{ matrix.target }}.tar.gz.sha256

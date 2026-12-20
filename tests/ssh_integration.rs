@@ -304,7 +304,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
             "--",
             "/bin/sh",
             "-c",
-            "printf 'restart-history-marker'; IFS= read -r line; printf 'restart-input:%s' \"$line\"; exec /bin/sleep 30",
+            "stty sane; printf 'restart-history-marker'; IFS= read -r line; printf 'restart-input:%s' \"$line\"; exec /bin/sleep 30",
         ],
         false,
     ));
@@ -359,7 +359,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
 
     writeln!(
         stream,
-        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[114,101,115,117,109,101,10]}}"
+        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[114,101,115,117,109,101,13]}}"
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
