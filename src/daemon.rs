@@ -11,6 +11,7 @@ mod unix {
     use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
     use serde::{de::DeserializeOwned, Deserialize, Serialize};
     use std::collections::{HashMap, VecDeque};
+    use std::fs::OpenOptions;
     use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -574,6 +575,16 @@ mod unix {
         io::Error::other(error.to_string())
     }
 
+    fn trace_event(event: impl std::fmt::Display) {
+        if std::env::var_os("ZK_DAEMON_TRACE").is_none() {
+            return;
+        }
+        let path = crate::persist::data_dir().join("daemon-test-trace.log");
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "pid={} {event}", std::process::id());
+        }
+    }
+
     fn socket_path() -> PathBuf {
         crate::persist::data_dir().join("daemon.sock")
     }
@@ -820,7 +831,20 @@ mod unix {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut writer = BufWriter::new(stream);
         let Some(request) = read_message::<_, Request>(&mut reader)? else {
+            trace_event("frontend client closed before request");
             return Ok(());
+        };
+        let kind = match &request {
+            Request::Ping => "ping",
+            Request::Shutdown => "shutdown",
+            Request::List => "list",
+            Request::Create { .. } => "create",
+            Request::Recover { .. } => "recover",
+            Request::Kill { .. } => "kill",
+            Request::Attach { .. } => "attach",
+            Request::Input { .. } => "input",
+            Request::Resize { .. } => "resize",
+            Request::Detach => "detach",
         };
         match request {
             Request::Ping => write_message(&mut writer, &Response::Ok),
@@ -830,16 +854,35 @@ mod unix {
                 Ok(())
             }
             request => {
-                let mut keeper = UnixStream::connect(keeper_socket_path())?;
+                trace_event(format!("frontend proxy request={kind} starting"));
+                let mut keeper = match UnixStream::connect(keeper_socket_path()) {
+                    Ok(keeper) => keeper,
+                    Err(error) => {
+                        trace_event(format!("frontend keeper-connect error={error}"));
+                        return Err(error);
+                    }
+                };
                 write_message(&mut keeper, &request)?;
                 let mut keeper_reader = BufReader::new(keeper.try_clone()?);
                 let mut client_writer = writer.into_inner().map_err(other)?;
                 thread::spawn(move || {
-                    let _ = io::copy(&mut reader, &mut keeper);
-                    let _ = keeper.shutdown(std::net::Shutdown::Write);
+                    let result = io::copy(&mut reader, &mut keeper);
+                    trace_event(format!(
+                        "frontend client-to-keeper result={:?}",
+                        result.as_ref().map(|bytes| *bytes).map_err(io::Error::kind)
+                    ));
+                    let shutdown = keeper.shutdown(std::net::Shutdown::Write);
+                    trace_event(format!("frontend keeper-write-shutdown={:?}", shutdown));
                 });
-                io::copy(&mut keeper_reader, &mut client_writer)?;
-                client_writer.flush()
+                let result = io::copy(&mut keeper_reader, &mut client_writer);
+                trace_event(format!(
+                    "frontend keeper-to-client result={:?}",
+                    result.as_ref().map(|bytes| *bytes).map_err(io::Error::kind)
+                ));
+                result?;
+                let result = client_writer.flush();
+                trace_event(format!("frontend client-flush={:?}", result));
+                result
             }
         }
     }
@@ -1045,17 +1088,30 @@ mod unix {
     }
 
     fn gateway() -> io::Result<()> {
+        trace_event("gateway connecting to frontend");
         let socket = UnixStream::connect(socket_path())?;
         let mut to_socket = socket.try_clone()?;
         thread::spawn(move || {
             let mut input = io::stdin();
-            let _ = io::copy(&mut input, &mut to_socket);
-            let _ = to_socket.shutdown(std::net::Shutdown::Write);
+            let result = io::copy(&mut input, &mut to_socket);
+            trace_event(format!(
+                "gateway client-to-front result={:?}",
+                result.as_ref().map(|bytes| *bytes).map_err(io::Error::kind)
+            ));
+            let shutdown = to_socket.shutdown(std::net::Shutdown::Write);
+            trace_event(format!("gateway front-write-shutdown={:?}", shutdown));
         });
         let mut socket = socket;
         let mut output = io::stdout();
-        io::copy(&mut socket, &mut output)?;
-        output.flush()
+        let result = io::copy(&mut socket, &mut output);
+        trace_event(format!(
+            "gateway front-to-client result={:?}",
+            result.as_ref().map(|bytes| *bytes).map_err(io::Error::kind)
+        ));
+        result?;
+        let result = output.flush();
+        trace_event(format!("gateway output-flush={:?}", result));
+        result
     }
 
     fn validate_host(host: &str) -> io::Result<()> {

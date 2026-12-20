@@ -81,6 +81,7 @@ esac
         let output = Command::new(BINARY)
             .args(args)
             .env("ZK_DATA_DIR", &self.data_dir)
+            .env("ZK_DAEMON_TRACE", "1")
             .env("ZK_TEST_BINARY", BINARY)
             .env("ZK_TEST_SSH_LOG", &self.ssh_log)
             .env("ZK_TEST_SSH_FAIL_START", if fail_start { "1" } else { "0" })
@@ -111,6 +112,7 @@ struct Gateway {
     input: Option<ChildStdin>,
     responses: Receiver<Result<serde_json::Value, String>>,
     errors: Receiver<String>,
+    trace_path: PathBuf,
 }
 
 impl Gateway {
@@ -118,6 +120,7 @@ impl Gateway {
         let mut child = Command::new(BINARY)
             .args(["daemon", "gateway"])
             .env("ZK_DATA_DIR", &environment.data_dir)
+            .env("ZK_DAEMON_TRACE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -149,6 +152,7 @@ impl Gateway {
             input: Some(input),
             responses,
             errors,
+            trace_path: environment.data_dir.join("daemon-test-trace.log"),
         }
     }
 
@@ -166,7 +170,8 @@ impl Gateway {
             Err(error) => {
                 let status = self.child.try_wait().ok().flatten();
                 let stderr = self.errors.try_recv().unwrap_or_default();
-                panic!("gateway desconectado: {error}; estado: {status:?}; stderr: {stderr}");
+                let trace = fs::read_to_string(&self.trace_path).unwrap_or_default();
+                panic!("gateway desconectado: {error}; estado: {status:?}; stderr: {stderr}; traza: {trace}");
             }
         }
     }
