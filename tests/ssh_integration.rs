@@ -6,7 +6,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_zk-terminal");
@@ -79,18 +81,12 @@ esac
         let output = Command::new(BINARY)
             .args(args)
             .env("ZK_DATA_DIR", &self.data_dir)
-            .env("ZK_DAEMON_TRACE", "1")
             .env("ZK_TEST_BINARY", BINARY)
             .env("ZK_TEST_SSH_LOG", &self.ssh_log)
             .env("ZK_TEST_SSH_FAIL_START", if fail_start { "1" } else { "0" })
             .env("PATH", &self.path)
             .output()
             .unwrap();
-        if !output.status.success() {
-            if let Ok(trace) = fs::read_to_string(self.data_dir.join("daemon-test-trace.log")) {
-                eprintln!("daemon trace:\n{trace}");
-            }
-        }
         output
     }
 }
@@ -108,6 +104,106 @@ impl Drop for TestEnvironment {
         }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+struct Gateway {
+    child: Child,
+    input: Option<ChildStdin>,
+    responses: Receiver<Result<serde_json::Value, String>>,
+}
+
+impl Gateway {
+    fn connect(environment: &TestEnvironment) -> Self {
+        let mut child = Command::new(BINARY)
+            .args(["daemon", "gateway"])
+            .env("ZK_DATA_DIR", &environment.data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("no se pudo iniciar el gateway local");
+        let input = child.stdin.take().expect("gateway sin stdin");
+        let output = child.stdout.take().expect("gateway sin stdout");
+        let (sender, responses) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let response = line.map_err(|error| error.to_string()).and_then(|line| {
+                    serde_json::from_str(&line).map_err(|error| error.to_string())
+                });
+                let failed = response.is_err();
+                if sender.send(response).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            input: Some(input),
+            responses,
+        }
+    }
+
+    fn send(&mut self, request: &serde_json::Value) {
+        writeln!(
+            self.input.as_mut().expect("gateway ya desconectado"),
+            "{request}"
+        )
+        .expect("no se pudo enviar solicitud al gateway");
+    }
+
+    fn receive(&self) -> serde_json::Value {
+        self.responses
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timeout esperando respuesta del gateway")
+            .expect("respuesta JSON inválida del gateway")
+    }
+
+    fn close(&mut self) {
+        if let Some(mut input) = self.input.take() {
+            let _ = writeln!(input, "{{\"type\":\"detach\"}}");
+            let _ = input.flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn collect_until(gateway: &Gateway, marker: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut output = String::new();
+    while Instant::now() < deadline && !output.contains(marker) {
+        let response = gateway.receive();
+        match response["type"].as_str() {
+            Some("output") => {
+                let bytes: Vec<u8> = response["bytes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|byte| byte.as_u64().unwrap() as u8)
+                    .collect();
+                output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            Some("error") => panic!("el daemon rechazó la operación: {response}"),
+            Some("exited") => panic!("la sesión terminó antes de responder: {response}"),
+            _ => {}
+        }
+    }
+    assert!(output.contains(marker), "salida recibida: {output:?}");
+    output
 }
 
 fn successful_output(output: Output) -> String {
@@ -344,52 +440,31 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     );
     std::thread::sleep(Duration::from_millis(150));
 
-    let mut before_stream =
-        UnixStream::connect(environment.data_dir.join("daemon-keeper.sock")).unwrap();
-    before_stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut before_reader = BufReader::new(before_stream.try_clone().unwrap());
-    writeln!(before_stream, "{{\"type\":\"attach\",\"id\":{session_id}}}").unwrap();
-    let mut line = String::new();
-    before_reader.read_line(&mut line).unwrap();
-    let attached: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let mut before_gateway = Gateway::connect(&environment);
+    before_gateway.send(&serde_json::json!({"type": "attach", "id": session_id}));
+    let attached = before_gateway.receive();
     assert_eq!(attached["type"], "attached", "{attached}");
     assert_eq!(attached["exit_code"], serde_json::Value::Null, "{attached}");
     assert_eq!(attached["interrupted"], false, "{attached}");
-
-    writeln!(
-        before_stream,
-        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[98,101,102,111,114,101,10]}}"
-    )
-    .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut before_output = String::new();
-    while Instant::now() < deadline && !before_output.contains("restart-input-before:before") {
-        line.clear();
-        before_reader.read_line(&mut line).unwrap();
-        if line.is_empty() {
-            continue;
-        }
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        if response["type"] == "output" {
-            let bytes: Vec<u8> = response["bytes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|byte| byte.as_u64().unwrap() as u8)
-                .collect();
-            before_output.push_str(&String::from_utf8_lossy(&bytes));
-        }
-    }
+    let replay: Vec<u8> = attached["replay"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|byte| byte.as_u64().unwrap() as u8)
+        .collect();
     assert!(
-        before_output.contains("restart-input-before:before"),
-        "entrada antes del reinicio: {before_output:?}; daemon trace: {}",
-        fs::read_to_string(environment.data_dir.join("daemon-test-trace.log"))
-            .unwrap_or_else(|error| format!("error leyendo trazas: {error}"))
+        String::from_utf8_lossy(&replay).contains("restart-history-marker"),
+        "{}",
+        String::from_utf8_lossy(&replay)
     );
-    writeln!(before_stream, "{{\"type\":\"detach\"}}").unwrap();
-    drop(before_stream);
+
+    before_gateway.send(&serde_json::json!({
+        "type": "input",
+        "id": session_id,
+        "bytes": b"before\n".to_vec()
+    }));
+    collect_until(&before_gateway, "restart-input-before:before");
+    before_gateway.close();
 
     successful_output_for(environment.run(["daemon", "stop"], false), "daemon stop");
     successful_output_for(environment.run(["daemon", "start"], false), "daemon start");
@@ -403,15 +478,9 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
         "{listed}"
     );
 
-    let mut stream = UnixStream::connect(environment.data_dir.join("daemon-keeper.sock")).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    writeln!(stream, "{{\"type\":\"attach\",\"id\":{session_id}}}").unwrap();
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    let attached: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let mut gateway = Gateway::connect(&environment);
+    gateway.send(&serde_json::json!({"type": "attach", "id": session_id}));
+    let attached = gateway.receive();
     assert_eq!(attached["type"], "attached", "{attached}");
     assert_eq!(attached["exit_code"], serde_json::Value::Null);
     assert_eq!(attached["interrupted"], false);
@@ -427,49 +496,13 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
         String::from_utf8_lossy(&replay)
     );
 
-    writeln!(
-        stream,
-        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[114,101,115,117,109,101,10]}}"
-    )
-    .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut output = String::new();
-    while Instant::now() < deadline {
-        line.clear();
-        reader.read_line(&mut line).unwrap();
-        if line.is_empty() {
-            continue;
-        }
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        if response["type"] == "error" {
-            panic!("el daemon rechazó la entrada tras reiniciar: {response}");
-        }
-        if response["type"] == "exited" {
-            panic!("la sesión terminó antes de responder: {response}");
-        }
-        if response["type"] == "output" {
-            let bytes: Vec<u8> = response["bytes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|byte| byte.as_u64().unwrap() as u8)
-                .collect();
-            output.push_str(&String::from_utf8_lossy(&bytes));
-            if output.contains("restart-input-after:resume") {
-                break;
-            }
-        }
-    }
-    assert!(
-        output.contains("restart-input-after:resume"),
-        "salida recibida: {output:?}; archivo de sesión: {}; daemon trace: {}",
-        fs::read_to_string(&archive_file)
-            .unwrap_or_else(|error| format!("error leyendo archivo: {error}")),
-        fs::read_to_string(environment.data_dir.join("daemon-test-trace.log"))
-            .unwrap_or_else(|error| format!("error leyendo trazas: {error}"))
-    );
-    writeln!(stream, "{{\"type\":\"detach\"}}").unwrap();
-    drop(stream);
+    gateway.send(&serde_json::json!({
+        "type": "input",
+        "id": session_id,
+        "bytes": b"resume\n".to_vec()
+    }));
+    collect_until(&gateway, "restart-input-after:resume");
+    gateway.close();
 
     successful_output(environment.run(
         [
