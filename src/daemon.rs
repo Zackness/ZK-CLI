@@ -1823,8 +1823,16 @@ mod unix {
                 thread::sleep(Duration::from_millis(10));
             }
             assert!(archive.get(original_id).unwrap().info.interrupted);
+            let output = Arc::clone(&managed.output);
             manager.kill(recovered.id).unwrap();
             drop(manager);
+            drop(managed);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !output.lock().unwrap().reader_done {
+                assert!(Instant::now() < deadline, "lector del PTY no terminó");
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(archive);
             std::fs::remove_dir_all(dir).unwrap();
         }
 
