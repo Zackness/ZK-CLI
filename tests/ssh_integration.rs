@@ -333,7 +333,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
         "{listed}"
     );
 
-    let mut stream = UnixStream::connect(environment.data_dir.join("daemon.sock")).unwrap();
+    let mut stream = UnixStream::connect(environment.data_dir.join("daemon-keeper.sock")).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
