@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -110,6 +110,7 @@ struct Gateway {
     child: Child,
     input: Option<ChildStdin>,
     responses: Receiver<Result<serde_json::Value, String>>,
+    errors: Receiver<String>,
 }
 
 impl Gateway {
@@ -119,12 +120,14 @@ impl Gateway {
             .env("ZK_DATA_DIR", &environment.data_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("no se pudo iniciar el gateway local");
         let input = child.stdin.take().expect("gateway sin stdin");
         let output = child.stdout.take().expect("gateway sin stdout");
+        let error_output = child.stderr.take().expect("gateway sin stderr");
         let (sender, responses) = mpsc::channel();
+        let (error_sender, errors) = mpsc::channel();
         thread::spawn(move || {
             for line in BufReader::new(output).lines() {
                 let response = line.map_err(|error| error.to_string()).and_then(|line| {
@@ -136,10 +139,16 @@ impl Gateway {
                 }
             }
         });
+        thread::spawn(move || {
+            let mut error = String::new();
+            let _ = BufReader::new(error_output).read_to_string(&mut error);
+            let _ = error_sender.send(error);
+        });
         Self {
             child,
             input: Some(input),
             responses,
+            errors,
         }
     }
 
@@ -151,11 +160,15 @@ impl Gateway {
         .expect("no se pudo enviar solicitud al gateway");
     }
 
-    fn receive(&self) -> serde_json::Value {
-        self.responses
-            .recv_timeout(Duration::from_secs(5))
-            .expect("timeout esperando respuesta del gateway")
-            .expect("respuesta JSON inválida del gateway")
+    fn receive(&mut self) -> serde_json::Value {
+        match self.responses.recv_timeout(Duration::from_secs(5)) {
+            Ok(response) => response.expect("respuesta JSON inválida del gateway"),
+            Err(error) => {
+                let status = self.child.try_wait().ok().flatten();
+                let stderr = self.errors.try_recv().unwrap_or_default();
+                panic!("gateway desconectado: {error}; estado: {status:?}; stderr: {stderr}");
+            }
+        }
     }
 
     fn close(&mut self) {
@@ -182,7 +195,7 @@ impl Drop for Gateway {
     }
 }
 
-fn collect_until(gateway: &Gateway, marker: &str) -> String {
+fn collect_until(gateway: &mut Gateway, marker: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut output = String::new();
     while Instant::now() < deadline && !output.contains(marker) {
@@ -463,7 +476,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
         "id": session_id,
         "bytes": b"before\n".to_vec()
     }));
-    collect_until(&before_gateway, "restart-input-before:before");
+    collect_until(&mut before_gateway, "restart-input-before:before");
     before_gateway.close();
 
     successful_output_for(environment.run(["daemon", "stop"], false), "daemon stop");
@@ -501,7 +514,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
         "id": session_id,
         "bytes": b"resume\n".to_vec()
     }));
-    collect_until(&gateway, "restart-input-after:resume");
+    collect_until(&mut gateway, "restart-input-after:resume");
     gateway.close();
 
     successful_output(environment.run(
