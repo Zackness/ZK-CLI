@@ -304,7 +304,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
             "--",
             "/bin/sh",
             "-c",
-            "stty sane; printf 'restart-history-marker'; IFS= read -r first; printf 'restart-input-before:%s' \"$first\"; IFS= read -r second; printf 'restart-input-after:%s' \"$second\"; exec /bin/sleep 30",
+            "stty raw -echo; printf 'restart-history-marker'; IFS= read -r first; printf 'restart-input-before:%s' \"$first\"; IFS= read -r second; printf 'restart-input-after:%s' \"$second\"; exec /bin/sleep 30",
         ],
         false,
     ));
@@ -337,7 +337,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     assert_eq!(attached["type"], "attached", "{attached}");
     writeln!(
         before_stream,
-        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[98,101,102,111,114,101,13]}}"
+        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[98,101,102,111,114,101,10]}}"
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -401,7 +401,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
 
     writeln!(
         stream,
-        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[114,101,115,117,109,101,13]}}"
+        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[114,101,115,117,109,101,10]}}"
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
