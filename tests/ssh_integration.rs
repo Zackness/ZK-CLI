@@ -359,7 +359,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
 
     writeln!(
         stream,
-        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[114,101,115,117,109,101,13]}}"
+        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[114,101,115,117,109,101,10]}}"
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
