@@ -304,7 +304,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
             "--",
             "/bin/sh",
             "-c",
-            "stty raw -echo; printf 'restart-history-marker'; IFS= read -r first; printf 'restart-input-before:%s' \"$first\"; IFS= read -r second; printf 'restart-input-after:%s' \"$second\"; exec /bin/sleep 30",
+            "stty raw -echo; printf 'restart-history-marker'; exec /bin/cat",
         ],
         false,
     ));
@@ -340,27 +340,46 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
         "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[98,101,102,111,114,101,10]}}"
     )
     .unwrap();
+    writeln!(
+        before_stream,
+        "{{\"type\":\"resize\",\"id\":{},\"rows\":24,\"cols\":80}}",
+        session_id.wrapping_add(1)
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut before_output = String::new();
-    while Instant::now() < deadline && !before_output.contains("restart-input-before:before") {
+    let mut processed_input = false;
+    while Instant::now() < deadline && (!before_output.contains("before") || !processed_input) {
         line.clear();
         before_reader.read_line(&mut line).unwrap();
         if line.is_empty() {
             continue;
         }
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        if response["type"] == "output" {
-            let bytes: Vec<u8> = response["bytes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|byte| byte.as_u64().unwrap() as u8)
-                .collect();
-            before_output.push_str(&String::from_utf8_lossy(&bytes));
+        match response["type"].as_str() {
+            Some("output") => {
+                let bytes: Vec<u8> = response["bytes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|byte| byte.as_u64().unwrap() as u8)
+                    .collect();
+                before_output.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            Some("error") => {
+                assert_eq!(response["message"], "operación no válida en sesión");
+                processed_input = true;
+            }
+            Some("exited") => panic!("la sesión terminó antes de responder: {response}"),
+            _ => {}
         }
     }
     assert!(
-        before_output.contains("restart-input-before:before"),
+        processed_input,
+        "el daemon no confirmó que procesó el input: {before_output:?}"
+    );
+    assert!(
+        before_output.contains("before"),
         "entrada antes del reinicio: {before_output:?}"
     );
     writeln!(before_stream, "{{\"type\":\"detach\"}}").unwrap();
@@ -427,13 +446,13 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
                 .map(|byte| byte.as_u64().unwrap() as u8)
                 .collect();
             output.push_str(&String::from_utf8_lossy(&bytes));
-            if output.contains("restart-input-after:resume") {
+            if output.contains("resume") {
                 break;
             }
         }
     }
     assert!(
-        output.contains("restart-input-after:resume"),
+        output.contains("resume"),
         "salida recibida: {output:?}; archivo de sesión: {}",
         fs::read_to_string(&archive_file)
             .unwrap_or_else(|error| format!("error leyendo archivo: {error}"))
