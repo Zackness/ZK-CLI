@@ -339,47 +339,43 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     assert_eq!(attached["interrupted"], false, "{attached}");
     writeln!(
         before_stream,
-        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[98,101,102,111,114,101,10]}}"
-    )
-    .unwrap();
-    writeln!(
-        before_stream,
         "{{\"type\":\"resize\",\"id\":{},\"rows\":24,\"cols\":80}}",
         session_id.wrapping_add(1)
     )
     .unwrap();
+    line.clear();
+    before_reader.read_line(&mut line).unwrap();
+    let invalid_resize: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(invalid_resize["type"], "error", "{invalid_resize}");
+    assert_eq!(
+        invalid_resize["message"], "operación no válida en sesión",
+        "{invalid_resize}"
+    );
+
+    writeln!(
+        before_stream,
+        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[98,101,102,111,114,101,10]}}"
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut before_output = String::new();
-    let mut processed_input = false;
-    while Instant::now() < deadline && (!before_output.contains("before") || !processed_input) {
+    while Instant::now() < deadline && !before_output.contains("before") {
         line.clear();
         before_reader.read_line(&mut line).unwrap();
         if line.is_empty() {
             continue;
         }
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        match response["type"].as_str() {
-            Some("output") => {
-                let bytes: Vec<u8> = response["bytes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|byte| byte.as_u64().unwrap() as u8)
-                    .collect();
-                before_output.push_str(&String::from_utf8_lossy(&bytes));
-            }
-            Some("error") => {
-                assert_eq!(response["message"], "operación no válida en sesión");
-                processed_input = true;
-            }
-            Some("exited") => panic!("la sesión terminó antes de responder: {response}"),
-            _ => {}
+        if response["type"] == "output" {
+            let bytes: Vec<u8> = response["bytes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|byte| byte.as_u64().unwrap() as u8)
+                .collect();
+            before_output.push_str(&String::from_utf8_lossy(&bytes));
         }
     }
-    assert!(
-        processed_input,
-        "el daemon no confirmó que procesó el input: {before_output:?}"
-    );
     assert!(
         before_output.contains("before"),
         "entrada antes del reinicio: {before_output:?}"
