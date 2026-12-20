@@ -128,22 +128,25 @@ fn successful_output_for(output: Output, operation: &str) -> String {
 fn remote_cli_manages_a_session_over_the_ssh_transport() {
     let environment = TestEnvironment::new();
     let cwd = environment.root.to_string_lossy().into_owned();
-    let create = successful_output(environment.run(
-        [
-            "remote",
-            "integration-host",
-            "new",
-            "--cwd",
-            &cwd,
-            "--title",
-            "ssh integration",
-            "--",
-            "/bin/sh",
-            "-c",
-            "printf ready; exec /bin/sleep 30",
-        ],
-        false,
-    ));
+    let create = successful_output_for(
+        environment.run(
+            [
+                "remote",
+                "integration-host",
+                "new",
+                "--cwd",
+                &cwd,
+                "--title",
+                "ssh integration",
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf ready; exec /bin/sleep 30",
+            ],
+            false,
+        ),
+        "remote new",
+    );
     let session_id = create
         .split_whitespace()
         .find_map(|word| word.parse::<i64>().ok())
@@ -155,7 +158,10 @@ fn remote_cli_manages_a_session_over_the_ssh_transport() {
         successful_output(environment.run(["remote", "integration-host", "status"], false));
     assert!(status.contains("daemon activo en integration-host"));
 
-    let listed = successful_output(environment.run(["remote", "integration-host", "list"], false));
+    let listed = successful_output_for(
+        environment.run(["remote", "integration-host", "list"], false),
+        "remote list",
+    );
     assert!(listed.contains(&format!("{session_id} | activa | ssh integration")));
     assert!(listed.contains(&cwd));
 
@@ -378,7 +384,9 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     }
     assert!(
         before_output.contains("restart-input-before:before"),
-        "entrada antes del reinicio: {before_output:?}"
+        "entrada antes del reinicio: {before_output:?}; daemon trace: {}",
+        fs::read_to_string(environment.data_dir.join("daemon-test-trace.log"))
+            .unwrap_or_else(|error| format!("error leyendo trazas: {error}"))
     );
     writeln!(before_stream, "{{\"type\":\"detach\"}}").unwrap();
     drop(before_stream);
