@@ -76,15 +76,22 @@ esac
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        Command::new(BINARY)
+        let output = Command::new(BINARY)
             .args(args)
             .env("ZK_DATA_DIR", &self.data_dir)
+            .env("ZK_DAEMON_TRACE", "1")
             .env("ZK_TEST_BINARY", BINARY)
             .env("ZK_TEST_SSH_LOG", &self.ssh_log)
             .env("ZK_TEST_SSH_FAIL_START", if fail_start { "1" } else { "0" })
             .env("PATH", &self.path)
             .output()
-            .unwrap()
+            .unwrap();
+        if !output.status.success() {
+            if let Ok(trace) = fs::read_to_string(self.data_dir.join("daemon-test-trace.log")) {
+                eprintln!("daemon trace:\n{trace}");
+            }
+        }
+        output
     }
 }
 
@@ -447,9 +454,11 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     }
     assert!(
         output.contains("restart-input-after:resume"),
-        "salida recibida: {output:?}; archivo de sesión: {}",
+        "salida recibida: {output:?}; archivo de sesión: {}; daemon trace: {}",
         fs::read_to_string(&archive_file)
-            .unwrap_or_else(|error| format!("error leyendo archivo: {error}"))
+            .unwrap_or_else(|error| format!("error leyendo archivo: {error}")),
+        fs::read_to_string(environment.data_dir.join("daemon-test-trace.log"))
+            .unwrap_or_else(|error| format!("error leyendo trazas: {error}"))
     );
     writeln!(stream, "{{\"type\":\"detach\"}}").unwrap();
     drop(stream);

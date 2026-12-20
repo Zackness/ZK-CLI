@@ -11,6 +11,7 @@ mod unix {
     use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
     use serde::{de::DeserializeOwned, Deserialize, Serialize};
     use std::collections::{HashMap, VecDeque};
+    use std::fs::OpenOptions;
     use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -488,12 +489,24 @@ mod unix {
         let response = Response::Output {
             bytes: bytes.to_vec(),
         };
+        let mut delivered = 0;
+        let mut dropped = 0;
         state
             .subscribers
             .retain(|subscriber| match subscriber.try_send(response.clone()) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+                Ok(()) => {
+                    delivered += 1;
+                    true
+                }
+                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                    dropped += 1;
+                    false
+                }
             });
+        trace_event(format!(
+            "pty-output bytes={} delivered={delivered} dropped={dropped}",
+            bytes.len()
+        ));
         persist_output(&mut state, false);
     }
 
@@ -572,6 +585,16 @@ mod unix {
 
     fn other(error: impl std::fmt::Display) -> io::Error {
         io::Error::other(error.to_string())
+    }
+
+    fn trace_event(event: impl std::fmt::Display) {
+        if std::env::var_os("ZK_DAEMON_TRACE").is_none() {
+            return;
+        }
+        let path = crate::persist::data_dir().join("daemon-test-trace.log");
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "pid={} {event}", std::process::id());
+        }
     }
 
     fn socket_path() -> PathBuf {
@@ -696,7 +719,7 @@ mod unix {
         let (subscriber, receiver) = mpsc::sync_channel(OUTPUT_QUEUE);
         let (replay, exit_code, interrupted) = {
             let mut output = session.output.lock().unwrap_or_else(|e| e.into_inner());
-            let replay = output.history.iter().copied().collect();
+            let replay: Vec<u8> = output.history.iter().copied().collect();
             let exit_code = if output.exit_sent {
                 output.exit_code
             } else {
@@ -706,6 +729,11 @@ mod unix {
             output.subscribers.push(subscriber);
             (replay, exit_code, interrupted)
         };
+        trace_event(format!(
+            "attach id={} replay_bytes={} exit_code={exit_code:?} interrupted={interrupted}",
+            session.info.id,
+            replay.len()
+        ));
         write_message(
             &mut writer,
             &Response::Attached {
@@ -718,14 +746,23 @@ mod unix {
             return Ok(());
         }
         let (control_tx, control_rx) = mpsc::channel();
+        let session_id = session.info.id;
         thread::spawn(move || loop {
             match read_message::<_, Request>(&mut reader) {
                 Ok(Some(request)) => {
+                    let kind = match &request {
+                        Request::Input { .. } => "input",
+                        Request::Resize { .. } => "resize",
+                        Request::Detach => "detach",
+                        _ => "other",
+                    };
+                    trace_event(format!("control-request id={session_id} type={kind}"));
                     if control_tx.send(Some(request)).is_err() {
                         break;
                     }
                 }
                 Ok(None) | Err(_) => {
+                    trace_event(format!("control-close id={session_id}"));
                     let _ = control_tx.send(None);
                     break;
                 }
@@ -745,6 +782,11 @@ mod unix {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .write_all(&bytes);
+                    trace_event(format!(
+                        "input-write id={id} bytes={} success={}",
+                        bytes.len(),
+                        result.is_ok()
+                    ));
                     if let Err(error) = result {
                         write_message(&mut writer, &response_error(error))?;
                     }
@@ -777,8 +819,20 @@ mod unix {
             }
             match receiver.recv_timeout(Duration::from_millis(25)) {
                 Ok(response) => {
+                    let output_bytes = match &response {
+                        Response::Output { bytes } => Some(bytes.len()),
+                        _ => None,
+                    };
                     let exited = matches!(response, Response::Exited { .. });
-                    write_message(&mut writer, &response)?;
+                    let result = write_message(&mut writer, &response);
+                    if let Some(bytes) = output_bytes {
+                        trace_event(format!(
+                            "attach-output id={} bytes={bytes} success={}",
+                            session.info.id,
+                            result.is_ok()
+                        ));
+                    }
+                    result?;
                     if exited {
                         detached = true;
                     }
@@ -1045,6 +1099,7 @@ mod unix {
     }
 
     fn gateway() -> io::Result<()> {
+        trace_event("gateway-connect");
         let socket = UnixStream::connect(keeper_socket_path())?;
         let mut to_socket = socket.try_clone()?;
         thread::spawn(move || {
@@ -1054,8 +1109,15 @@ mod unix {
         });
         let mut socket = socket;
         let mut output = io::stdout();
-        io::copy(&mut socket, &mut output)?;
-        output.flush()
+        let result = io::copy(&mut socket, &mut output).and_then(|_| output.flush());
+        trace_event(format!(
+            "gateway-output result={:?}",
+            result.as_ref().map(|_| ()).map_err(io::Error::kind)
+        ));
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            result => result,
+        }
     }
 
     fn validate_host(host: &str) -> io::Result<()> {

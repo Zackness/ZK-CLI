@@ -6,7 +6,7 @@
 #
 # Variables opcionales:
 #   ZK_INSTALL_DIR   carpeta destino (por defecto ~/.local/bin)
-#   ZK_VERSION       versión a instalar, p. ej. v0.3.0 (por defecto la última)
+#   ZK_VERSION       versión a instalar, p. ej. v0.3.1 (por defecto la última)
 #   ZK_BASE_URL      otra fuente de descargas (espejo o pruebas)
 set -eu
 
