@@ -327,6 +327,7 @@ pub fn start(
     mcp_config: Option<PathBuf>,
     codex_mcp_args: Vec<String>,
     local_config: Option<crate::local_model::Config>,
+    remote_job: Option<crate::remote::Job>,
 ) -> Running {
     let (tx, rx) = mpsc::channel();
     let (input, wire) = mpsc::channel();
@@ -385,28 +386,91 @@ pub fn start(
                 },
             }
         } else if let Some(mode) = Mode::for_agent(&agent) {
-            let _ = tx.send(Event::Status(format!("Iniciando {agent}…")));
-            let mut cmd = crate::agents::command(&agent);
-            if mode == Mode::Claude {
-                if let Some(path) = mcp_config.as_ref().filter(|_| !mcp_servers.is_empty()) {
-                    cmd.arg("--mcp-config").arg(path);
+            if let Some(job) = remote_job.as_ref() {
+                let _ = tx.send(Event::Status(format!(
+                    "Preparando worker SSH {}…",
+                    job.worker.name
+                )));
+                if !mcp_servers.is_empty() {
+                    TurnResult {
+                        text: "Los workers SSH todavía no admiten servidores MCP; configura la tarea para ejecutarse localmente".into(),
+                        failed: true,
+                        session: None,
+                        checkpoint: None,
+                        usage: Usage::default(),
+                    }
+                } else {
+                    match crate::remote::prepare(job) {
+                        Ok(prepared) => {
+                            let remote_cwd = crate::remote::protocol_cwd(&prepared);
+                            let cmd =
+                                crate::remote::agent_command(&prepared, &agent, &mode.args(None));
+                            let _ = tx.send(Event::Status(format!(
+                                "Ejecutando {agent} en {}…",
+                                job.worker.name
+                            )));
+                            let mut result = execute(
+                                cmd,
+                                mode,
+                                &cwd,
+                                &remote_cwd,
+                                &prompt,
+                                None,
+                                Vec::new(),
+                                &tx,
+                                reader,
+                                wire,
+                            );
+                            if let Err(error) = crate::remote::sync_back(&prepared) {
+                                result.failed = true;
+                                if !result.text.is_empty() {
+                                    result.text.push_str("\n\n");
+                                }
+                                result.text.push_str(&format!(
+                                    "No se pudieron recuperar los cambios de {}: {error}",
+                                    job.worker.name
+                                ));
+                            }
+                            result.session = None;
+                            result
+                        }
+                        Err(error) => TurnResult {
+                            text: format!(
+                                "No se pudo preparar el worker {}: {error}",
+                                job.worker.name
+                            ),
+                            failed: true,
+                            session: None,
+                            checkpoint: None,
+                            usage: Usage::default(),
+                        },
+                    }
                 }
+            } else {
+                let _ = tx.send(Event::Status(format!("Iniciando {agent}…")));
+                let mut cmd = crate::agents::command(&agent);
+                if mode == Mode::Claude {
+                    if let Some(path) = mcp_config.as_ref().filter(|_| !mcp_servers.is_empty()) {
+                        cmd.arg("--mcp-config").arg(path);
+                    }
+                }
+                if mode == Mode::Codex && !mcp_servers.is_empty() {
+                    cmd.args(codex_mcp_args);
+                }
+                cmd.args(mode.args(session.as_deref()));
+                execute(
+                    cmd,
+                    mode,
+                    &cwd,
+                    &cwd,
+                    &prompt,
+                    session,
+                    mcp_servers,
+                    &tx,
+                    reader,
+                    wire,
+                )
             }
-            if mode == Mode::Codex && !mcp_servers.is_empty() {
-                cmd.args(codex_mcp_args);
-            }
-            cmd.args(mode.args(session.as_deref()));
-            execute(
-                cmd,
-                mode,
-                &cwd,
-                &prompt,
-                session,
-                mcp_servers,
-                &tx,
-                reader,
-                wire,
-            )
         } else {
             TurnResult {
                 text: format!("Agente de chat desconocido: {agent}"),
@@ -492,6 +556,7 @@ fn execute(
     mut cmd: Command,
     mode: Mode,
     cwd: &Path,
+    protocol_cwd: &Path,
     prompt: &str,
     session: Option<String>,
     mcp_servers: Vec<Value>,
@@ -508,7 +573,7 @@ fn execute(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut state = Engine::new(mode, cwd, prompt, session, ui);
+    let mut state = Engine::new(mode, protocol_cwd, prompt, session, ui);
     state.set_mcp_servers(mcp_servers);
     let mut diagnostic = String::new();
     let result = (|| -> Result<(), String> {

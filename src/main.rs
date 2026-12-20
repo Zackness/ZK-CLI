@@ -3,6 +3,7 @@ mod app;
 mod chat;
 mod checkpoint;
 mod clipboard;
+mod daemon;
 mod editor;
 mod finder;
 mod git;
@@ -15,12 +16,14 @@ mod parallel;
 mod persist;
 mod plugins;
 mod pty;
+mod remote;
 mod review;
 mod rules;
 mod search;
 mod theme;
 mod tree;
 mod ui;
+mod validation;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -60,6 +63,8 @@ Uso: zk-terminal [opciones] [directorio | archivo]
   --history [texto]    imprime el historial guardado (lo que escribiste en agentes y shells)
   --index [dir]        crea el mapa del proyecto (.zk/INDEX.md y la base vectorial)
   --search texto       busca fragmentos en ese mapa, sin abrir el IDE
+  daemon start|status|stop [--all]  administra el daemon y las sesiones PTY
+  remote HOST ...      administra sesiones PTY en otro equipo mediante SSH
   -V, --version        versión instalada
   -h, --help           esta ayuda
 
@@ -91,7 +96,15 @@ fn print_history(query: Option<&str>) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let mut restore = true;
     let mut arg: Option<PathBuf> = None;
-    let mut args = std::env::args().skip(1);
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(command) = raw_args.first() {
+        match command.as_str() {
+            "daemon" => return daemon::run(&raw_args[1..]),
+            "remote" => return daemon::remote(&raw_args[1..]),
+            _ => {}
+        }
+    }
+    let mut args = raw_args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
             "-h" | "--help" => {
@@ -279,6 +292,7 @@ impl Workspaces {
                 a.terms.take_dirty();
                 a.agents.take_dirty();
                 a.poll_chat();
+                a.poll_remote();
                 a.lsp.poll();
                 a.lsp.events.clear();
                 a.persist_tick(false);
@@ -333,6 +347,7 @@ fn run(terminal: &mut Term, ws: &mut Workspaces) -> io::Result<()> {
             | app.poll_chat()
             | app.poll_search()
             | app.poll_plugins()
+            | app.poll_remote()
             | app.lsp_tick()
         {
             needs_draw = true;

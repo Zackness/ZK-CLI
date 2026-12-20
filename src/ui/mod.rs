@@ -69,6 +69,44 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         draw_intro(frame, frame.area(), t);
     }
     draw_notice(frame, frame.area(), app, t);
+    #[cfg(unix)]
+    if let Some(prompt) = &app.remote_prompt {
+        draw_remote_prompt(frame, frame.area(), prompt, t);
+    }
+}
+
+#[cfg(unix)]
+fn draw_remote_prompt(frame: &mut Frame, screen: Rect, prompt: &str, t: &Theme) {
+    let width = screen.width.min(88);
+    let height = screen.height.min(8);
+    let area = Rect::new(
+        screen.x + screen.width.saturating_sub(width) / 2,
+        screen.y + screen.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .title(" Sesión remota · SSH ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(t.accent))
+        .style(t.surface());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = vec![
+        Line::from(prompt.to_string()),
+        Line::from(""),
+        Line::from("HOST list | HOST attach ID | HOST kill ID"),
+        Line::from("HOST new [--cwd DIR] [--title TEXTO] -- CMD [ARGS...]"),
+        Line::from("Enter ejecutar · Esc cancelar"),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(t.surface())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
@@ -729,11 +767,15 @@ fn draw_transcript(frame: &mut Frame, body: Rect, app: &mut App, t: &Theme, acti
             t.title_active(),
         )));
         lines.push(Line::from(Span::styled(
-            "  Escribe abajo y pulsa Enter. El programa corre por debajo,",
+            "  Escribe abajo y pulsa Enter. Usa /run <encargo> para descomponerlo,",
             t.muted(),
         )));
         lines.push(Line::from(Span::styled(
-            "  sin su propia pantalla. Lo que hables se guarda.",
+            "  guardarlo y ejecutarlo como tareas persistentes.",
+            t.muted(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "  En tareas en revisión usa /approve para promover o /reject para descartarlas.",
             t.muted(),
         )));
     }
@@ -2028,7 +2070,16 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
         None if app.editor.dirty => "[sin nombre] ●".to_string(),
         None => "bienvenida".to_string(),
     };
-    let panel_title = if app.chat_tab_active {
+    #[cfg(unix)]
+    let remote_index = if active { app.remote_tab_active } else { None };
+    #[cfg(not(unix))]
+    let remote_index: Option<usize> = None;
+    let panel_title = if let Some(index) = remote_index {
+        app.remote_tabs
+            .get(index)
+            .map(|tab| format!("Remoto · {}", tab.title()))
+            .unwrap_or_else(|| format!("Editor · {shown_path}"))
+    } else if app.chat_tab_active {
         app.open_chat
             .and_then(|id| app.chats.iter().find(|c| c.id == id))
             .map(|chat| format!("Agente · {}", chat.title))
@@ -2043,7 +2094,11 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // El chat abierto es una pestaña virtual junto a las pestañas de código.
     let titles = app.tab_titles();
-    if (titles.len() > 1 || app.open_chat.is_some()) && inner.height > 2 {
+    #[cfg(unix)]
+    let has_remote_tabs = !app.remote_tabs.is_empty();
+    #[cfg(not(unix))]
+    let has_remote_tabs = false;
+    if (titles.len() > 1 || app.open_chat.is_some() || has_remote_tabs) && inner.height > 2 {
         let label = |(name, dirty, _): &(String, bool, bool)| {
             format!(" {name}{} ", if *dirty { " ●" } else { "" })
         };
@@ -2167,6 +2222,67 @@ fn draw_editor(frame: &mut Frame, area: Rect, app: &mut App) {
         app.editor_cursor = None;
         app.editor_text = (0, 0, 0, 0);
         draw_transcript(frame, inner, app, t, active);
+        return;
+    }
+
+    #[cfg(unix)]
+    if let Some(index) = remote_index {
+        app.editor_cursor = None;
+        app.editor_text = (0, 0, 0, 0);
+        if inner.width < 1 || inner.height < 1 {
+            return;
+        }
+        let show_cursor = active && !app.show_help;
+        if let Some(tab) = app.remote_tabs.get_mut(index) {
+            tab.resize(inner.height, inner.width);
+            tab.parser.set_scrollback(tab.scroll);
+            let (lines, cursor, hidden_cursor, scrollback) = {
+                let screen = tab.parser.screen();
+                (
+                    screen_lines(screen, inner.height, inner.width, t),
+                    screen.cursor_position(),
+                    screen.hide_cursor(),
+                    screen.scrollback(),
+                )
+            };
+            tab.scroll = scrollback;
+            frame.render_widget(Paragraph::new(lines), inner);
+            let interrupted = tab
+                .session
+                .as_ref()
+                .is_some_and(|session| session.interrupted);
+            let status = if interrupted {
+                Some("Sesión interrumpida al reiniciar el daemon · historial recuperado".into())
+            } else {
+                tab.error
+                    .as_ref()
+                    .map(|error| format!("Error remoto: {error}"))
+                    .or_else(|| {
+                        tab.exit_code
+                            .map(|code| format!("Proceso terminado · código {code}"))
+                    })
+            };
+            if let Some(status) = status {
+                let y = inner.y.saturating_add(inner.height.saturating_sub(1));
+                frame.render_widget(
+                    Paragraph::new(status)
+                        .style(Style::default().fg(t.warn).bg(t.bg))
+                        .wrap(Wrap { trim: true }),
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
+            }
+            if show_cursor
+                && !hidden_cursor
+                && scrollback == 0
+                && tab.exit_code.is_none()
+                && !interrupted
+            {
+                let (row, col) = cursor;
+                if row < inner.height && col < inner.width {
+                    frame.set_cursor_position(Position::new(inner.x + col, inner.y + row));
+                }
+            }
+        }
         return;
     }
 
@@ -2420,6 +2536,11 @@ fn draw_intro(frame: &mut Frame, area: Rect, t: &Theme) {
         row("Ctrl+P", "abre archivos · Alt+F busca en todo el proyecto"),
         row("F7", "chat con un agente · Ctrl+D revisa lo que cambió"),
         row("Alt+V", "abre una URL local en el navegador del sistema"),
+        #[cfg(unix)]
+        row(
+            "Alt+R",
+            "conecta sesiones remotas por SSH en pestañas del editor",
+        ),
         row("Alt+O", "cambia de repo sin cerrar nada"),
         row("Alt+X", "todas las acciones por nombre · F1 ayuda"),
         Line::from(""),
@@ -2860,6 +2981,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Alt+X", "paleta de comandos: todas las acciones por nombre"),
         ("Ctrl+P", "abrir un archivo por nombre (archivo:42 va a la línea)"),
         ("F7", "nuevo chat con un agente (Junie, Codex, Claude, Gemini)"),
+        #[cfg(unix)]
+        ("Alt+R", "sesiones remotas: list, attach/recover ID, kill ID o new -- CMD"),
         ("Alt+V", "abrir una URL local en el navegador del sistema"),
         ("Alt+O", "cambiar de repo; los demás siguen abiertos y corriendo"),
         ("F1", "esta ayuda · escribe para filtrar"),

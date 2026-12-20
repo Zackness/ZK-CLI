@@ -1,8 +1,8 @@
 [package]
 name = "zk-terminal"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "IDE en la terminal con agentes de IA: editor estilo VS Code, git, LSP y revisión de cambios"
+description = "IDE de terminal y orquestador de agentes de IA con revisión segura y ejecución distribuida por SSH"
 license = "PolyForm-Noncommercial-1.0.0"
 repository = "https://github.com/Zackness/ZK-CLI"
 

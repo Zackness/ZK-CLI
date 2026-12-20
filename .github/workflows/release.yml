@@ -1,6 +1,6 @@
-# Publica binarios de zk-terminal al subir una etiqueta de versión (v0.1.0, v0.2.0…).
+# Publica binarios de zk-terminal al subir una etiqueta de versión (v0.1.0, v0.2.0, v0.3.0…).
 # También se puede lanzar a mano para recompilar una versión ya etiquetada:
-#   gh workflow run release -f tag=v0.2.0
+#   gh workflow run release -f tag=v0.3.0
 name: release
 
 on:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Etiqueta a compilar y publicar (p. ej. v0.2.0)"
+        description: "Etiqueta a compilar y publicar (p. ej. v0.3.0)"
         required: true
 
 permissions:

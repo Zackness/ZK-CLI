@@ -23,12 +23,13 @@ pub struct Worktree {
     pub base: String,
     /// Encargo común del grupo.
     pub group: i64,
+    /// Indica que los cambios ya se aplicaron al repositorio principal.
+    pub integrated: bool,
 }
 
 impl Worktree {
     pub fn to_body(&self) -> String {
-        json!({"top":self.top,"wt":self.wt,"dir":self.dir,"base":self.base,"group":self.group})
-            .to_string()
+        json!({"top":self.top,"wt":self.wt,"dir":self.dir,"base":self.base,"group":self.group,"integrated":self.integrated}).to_string()
     }
 
     pub fn from_body(body: &str) -> Option<Self> {
@@ -40,6 +41,7 @@ impl Worktree {
             dir: p("dir")?,
             base: v["base"].as_str()?.to_owned(),
             group: v["group"].as_i64().unwrap_or(0),
+            integrated: v["integrated"].as_bool().unwrap_or(false),
         })
     }
 }
@@ -154,7 +156,14 @@ pub fn create(root: &Path, data_dir: &Path, group: i64, agent: &str) -> Result<W
         dir,
         base,
         group,
+        integrated: false,
     })
+}
+
+/// Indica si el repositorio tiene un commit desde el que se puedan crear worktrees.
+pub fn supports_parallel(root: &Path) -> bool {
+    crate::git::toplevel(root)
+        .is_some_and(|top| git(&top, &["rev-parse", "--verify", "HEAD"], None).is_ok())
 }
 
 /// Borra la copia (al cerrar su chat).
@@ -183,11 +192,29 @@ pub fn changes(
 /// Trae al repo los cambios de la copia (desde que se creó). Antes toma una foto
 /// del repo para poder deshacerlo. Devuelve cuántos archivos cambió.
 pub fn bring(w: &Worktree, data_dir: &Path, main: &Shadow) -> Result<usize, String> {
+    bring_changes(w, data_dir, main, false)
+}
+
+/// Integra los cambios de una tarea; también acepta que no haya cambios.
+pub fn bring_task(w: &Worktree, data_dir: &Path, main: &Shadow) -> Result<usize, String> {
+    bring_changes(w, data_dir, main, true)
+}
+
+fn bring_changes(
+    w: &Worktree,
+    data_dir: &Path,
+    main: &Shadow,
+    allow_empty: bool,
+) -> Result<usize, String> {
     let shadow = Shadow::open(data_dir, &w.dir)?;
     let now = shadow.snapshot("traer")?;
     let files = shadow.changes(&w.base, &now)?.len();
     if files == 0 {
-        return Err("Este agente no cambió archivos".into());
+        return if allow_empty {
+            Ok(0)
+        } else {
+            Err("Este agente no cambió archivos".into())
+        };
     }
     let patch = shadow.diff_patch(&w.base, &now)?;
     main.snapshot("antes de traer cambios de un agente")?;

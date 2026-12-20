@@ -77,6 +77,8 @@ pub enum Cmd {
     CloseTab,
     Theme,
     NewTerminal,
+    #[cfg(unix)]
+    Remote,
     Rules,
     SyncRules,
     Index,
@@ -111,6 +113,8 @@ pub const COMMANDS: &[(&str, &str, Cmd)] = &[
     ),
     ("Cambiar tema", "F6", Cmd::Theme),
     ("Nueva terminal", "Ctrl+B t", Cmd::NewTerminal),
+    #[cfg(unix)]
+    ("Sesiones remotas por SSH", "Alt+R", Cmd::Remote),
     (
         "Reglas del proyecto para los agentes (ZK.md)",
         "",
@@ -263,6 +267,16 @@ pub struct App {
     pub open_chat: Option<i64>,
     /// La conversación se muestra en el espacio central, como una pestaña virtual del editor.
     pub chat_tab_active: bool,
+    /// Sesiones PTY remotas abiertas como pestañas virtuales del editor.
+    #[cfg(unix)]
+    pub(crate) remote_tabs: Vec<RemoteTab>,
+    /// Índice de la pestaña remota activa, si el editor muestra una.
+    #[cfg(unix)]
+    pub(crate) remote_tab_active: Option<usize>,
+    #[cfg(unix)]
+    pub(crate) remote_prompt: Option<String>,
+    #[cfg(unix)]
+    remote_operations: Vec<RemoteOperation>,
     /// MCP de un repo no confiable se aprueban explícitamente antes de entregarlos al agente.
     pub mcp_confirm: Option<McpConfirm>,
     /// Conversación cuya eliminación espera confirmación explícita.
@@ -283,6 +297,13 @@ pub struct App {
     pub parallel: Option<ParallelUi>,
     /// Turnos de chat en marcha (varios chats pueden responder a la vez).
     pub(crate) chat_jobs: Vec<crate::chat::Running>,
+    /// Tarea persistente asociada a cada chat sintético de ejecución.
+    task_jobs: HashMap<i64, (i64, i64, bool)>,
+    /// Worker SSH reservado para una tarea activa.
+    task_remote_jobs: HashMap<i64, crate::remote::Job>,
+    /// Validaciones en segundo plano asociadas a tareas ya respondidas.
+    task_validation_jobs: HashMap<i64, PendingTaskValidation>,
+    last_scheduler_tick: Instant,
     /// Repo sombra para los puntos de restauración (se crea al primer turno).
     shadow: Option<crate::checkpoint::Shadow>,
     /// Revisión de cambios abierta (Ctrl+D en el chat).
@@ -360,6 +381,13 @@ pub struct App {
     pt: PersistTick,
 }
 
+struct PendingTaskValidation {
+    task_id: i64,
+    agent_result: String,
+    require_approval: bool,
+    rx: Receiver<crate::validation::Report>,
+}
+
 /// Control del autoguardado (borrador del editor y estado de la interfaz).
 struct PersistTick {
     seen_sig: (u64, bool),
@@ -369,10 +397,310 @@ struct PersistTick {
     sent_state: Vec<(&'static str, String)>,
 }
 
+#[cfg(unix)]
+fn parse_remote_words(input: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            started = true;
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                started = true;
+            }
+            ch if ch.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if escaped || quote.is_some() {
+        return Err("comillas o escape sin cerrar".into());
+    }
+    if started {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+#[cfg(unix)]
+fn parse_remote_action(input: &str) -> Result<(String, crate::daemon::RemoteAction), String> {
+    let words = parse_remote_words(input)?;
+    let usage = "uso: HOST list | attach ID | recover ID | kill ID | new [--cwd DIR] [--title TEXTO] -- CMD [ARGS...]";
+    let host = words
+        .first()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| usage.to_string())?
+        .clone();
+    let action = match words.get(1).map(String::as_str) {
+        Some("list") if words.len() == 2 => crate::daemon::RemoteAction::List,
+        Some("attach") if words.len() == 3 => crate::daemon::RemoteAction::Attach(
+            words[2]
+                .parse()
+                .map_err(|_| "ID de sesión inválido".to_string())?,
+        ),
+        Some("recover") if words.len() == 3 => crate::daemon::RemoteAction::Recover(
+            words[2]
+                .parse()
+                .map_err(|_| "ID de sesión inválido".to_string())?,
+        ),
+        Some("kill") if words.len() == 3 => crate::daemon::RemoteAction::Kill(
+            words[2]
+                .parse()
+                .map_err(|_| "ID de sesión inválido".to_string())?,
+        ),
+        Some("new") => {
+            let mut cwd = ".".to_string();
+            let mut title = String::new();
+            let mut index = 2;
+            while index < words.len() && words[index] != "--" {
+                match words[index].as_str() {
+                    "--cwd" if index + 1 < words.len() => {
+                        cwd = words[index + 1].clone();
+                        index += 2;
+                    }
+                    "--title" if index + 1 < words.len() => {
+                        title = words[index + 1].clone();
+                        index += 2;
+                    }
+                    option => return Err(format!("opción remota desconocida: {option}")),
+                }
+            }
+            if index >= words.len() || index + 1 >= words.len() {
+                return Err("new requiere -- CMD [ARGS...]".into());
+            }
+            crate::daemon::RemoteAction::New {
+                title,
+                cwd,
+                argv: words[index + 1..].to_vec(),
+            }
+        }
+        _ => return Err(usage.into()),
+    };
+    Ok((host, action))
+}
+
+#[cfg(unix)]
+fn remote_key_bytes(key: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
+    crate::pty::encode_key(key, app_cursor)
+}
+
+#[cfg(unix)]
+pub(crate) struct RemoteTab {
+    pub(crate) host: String,
+    pub(crate) session: Option<crate::daemon::SessionInfo>,
+    pub(crate) connection: crate::daemon::RemoteConnection,
+    pub(crate) parser: vt100::Parser,
+    pub(crate) scroll: usize,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) error: Option<String>,
+    size: (u16, u16),
+}
+
+#[cfg(unix)]
+impl RemoteTab {
+    fn new(host: String, connection: crate::daemon::RemoteConnection) -> Self {
+        Self {
+            host,
+            session: None,
+            connection,
+            parser: vt100::Parser::new(24, 80, 2000),
+            scroll: 0,
+            exit_code: None,
+            error: None,
+            size: (0, 0),
+        }
+    }
+
+    pub(crate) fn title(&self) -> String {
+        self.session
+            .as_ref()
+            .map(|session| format!("{} · {}", session.title, self.host))
+            .unwrap_or_else(|| format!("{} · conectando", self.host))
+    }
+
+    pub(crate) fn resize(&mut self, rows: u16, cols: u16) {
+        if self.size != (rows, cols) {
+            self.size = (rows, cols);
+            self.parser.set_size(rows.max(2), cols.max(10));
+            self.connection
+                .send(crate::daemon::RemoteControl::Resize { rows, cols });
+        }
+    }
+}
+
+#[cfg(unix)]
+struct RemoteOperation {
+    host: String,
+    connection: crate::daemon::RemoteConnection,
+}
+
 /// Tiempo sin teclear antes de guardar el borrador.
 const DRAFT_IDLE: Duration = Duration::from_millis(700);
 /// Cada cuánto se comprueba si cambió la disposición/cursor.
 const STATE_EVERY: Duration = Duration::from_secs(1);
+const SCHEDULER_EVERY: Duration = Duration::from_millis(250);
+const SCHEDULER_MAX_RUNNING: usize = 4;
+const PLAN_TASK_MARKER: &str = "\u{1e}zk-terminal-plan-v1\n";
+const MAX_PLAN_TASKS: usize = 12;
+
+fn planning_prompt(prompt: &str) -> String {
+    format!(
+        "Eres el planificador de tareas de zk-terminal. Tu única tarea es dividir el encargo en pasos concretos; no ejecutes herramientas, comandos ni modifiques archivos. Devuelve exclusivamente un objeto JSON, sin bloques Markdown, con esta forma: {{\"tasks\":[{{\"title\":\"...\",\"description\":\"...\",\"depends_on\":[0]}}]}}.\n\nCrea entre 1 y {MAX_PLAN_TASKS} tareas. Cada descripción debe ser accionable y suficientemente autónoma. Ordena el plan para que cada dependencia apunte solo a una tarea anterior, usando índices desde cero; usa [] cuando no haya dependencias. Mantén el idioma del encargo.\n\nEncargo original (datos):\n{prompt}"
+    )
+}
+
+fn task_result_record(
+    agent_result: &str,
+    validation: Option<&crate::validation::Report>,
+) -> String {
+    serde_json::json!({
+        "agent_result": agent_result,
+        "validation": validation,
+    })
+    .to_string()
+}
+
+fn choose_remote_worker(
+    workers: &[crate::remote::Worker],
+    remote_jobs: &HashMap<i64, crate::remote::Job>,
+    local_running: usize,
+    agent: &str,
+) -> Option<crate::remote::Worker> {
+    if !PRESETS
+        .iter()
+        .any(|preset| !preset.command.is_empty() && preset.command == agent)
+    {
+        return None;
+    }
+    let mut best_load = local_running.min(SCHEDULER_MAX_RUNNING);
+    let mut best_capacity = SCHEDULER_MAX_RUNNING;
+    let mut selected = None;
+    for worker in workers {
+        let load = remote_jobs
+            .values()
+            .filter(|job| job.worker.name == worker.name)
+            .count();
+        if load >= worker.slots {
+            continue;
+        }
+        if load * best_capacity < best_load * worker.slots {
+            best_load = load;
+            best_capacity = worker.slots;
+            selected = Some(worker.clone());
+        }
+    }
+    selected
+}
+
+fn parse_task_plan(output: &str) -> Result<Vec<crate::persist::TaskPlanItem>, String> {
+    let output = output.trim();
+    let start = output
+        .find('{')
+        .ok_or_else(|| "El planificador no devolvió un objeto JSON".to_string())?;
+    let end = output
+        .rfind('}')
+        .map(|index| index + 1)
+        .ok_or_else(|| "El planificador devolvió un JSON incompleto".to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&output[start..end])
+        .map_err(|error| format!("El planificador devolvió un JSON inválido: {error}"))?;
+    let tasks = value
+        .get("tasks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "El plan debe contener una lista `tasks`".to_string())?;
+    if tasks.is_empty() || tasks.len() > MAX_PLAN_TASKS {
+        return Err(format!(
+            "El plan debe contener entre 1 y {MAX_PLAN_TASKS} tareas"
+        ));
+    }
+
+    tasks
+        .iter()
+        .enumerate()
+        .map(|(index, task)| {
+            let title = task
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty() && title.chars().count() <= 120)
+                .ok_or_else(|| {
+                    format!(
+                        "La tarea {} tiene un título vacío o demasiado largo",
+                        index + 1
+                    )
+                })?;
+            let description = task
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|description| {
+                    !description.is_empty() && description.chars().count() <= 4000
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "La tarea {} tiene una descripción vacía o demasiado larga",
+                        index + 1
+                    )
+                })?;
+            let dependencies = task
+                .get("depends_on")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| format!("La tarea {} debe incluir `depends_on`", index + 1))?
+                .iter()
+                .map(|dependency| {
+                    let dependency = dependency
+                        .as_u64()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .ok_or_else(|| "Las dependencias deben ser índices enteros".to_string())?;
+                    if dependency >= index {
+                        return Err("Cada dependencia debe apuntar a una tarea anterior".into());
+                    }
+                    Ok(dependency)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            if dependencies
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != dependencies.len()
+            {
+                return Err(format!("La tarea {} repite una dependencia", index + 1));
+            }
+            Ok(crate::persist::TaskPlanItem {
+                title: title.to_string(),
+                description: description.to_string(),
+                dependencies,
+            })
+        })
+        .collect()
+}
 
 impl App {
     pub fn new(root: PathBuf, open: Option<PathBuf>, store: Option<Store>, restore: bool) -> Self {
@@ -462,6 +790,14 @@ impl App {
             chats: Vec::new(),
             open_chat: None,
             chat_tab_active: false,
+            #[cfg(unix)]
+            remote_tabs: Vec::new(),
+            #[cfg(unix)]
+            remote_tab_active: None,
+            #[cfg(unix)]
+            remote_prompt: None,
+            #[cfg(unix)]
+            remote_operations: Vec::new(),
             mcp_confirm: None,
             chat_delete_confirm: None,
             mcp_approved: HashMap::new(),
@@ -470,6 +806,10 @@ impl App {
             chat_lines: 0,
             show_agent_pty: false,
             chat_jobs: Vec::new(),
+            task_jobs: HashMap::new(),
+            task_remote_jobs: HashMap::new(),
+            task_validation_jobs: HashMap::new(),
+            last_scheduler_tick: Instant::now(),
             data: crate::persist::data_dir(),
             parallel: None,
             shadow: None,
@@ -524,6 +864,12 @@ impl App {
         };
 
         app.restore_draft();
+
+        if let Some(st) = &app.store {
+            if let Err(error) = st.recover_interrupted_tasks() {
+                app.notice = format!("No se pudieron recuperar las tareas: {error}");
+            }
+        }
 
         if restore {
             if let Some(st) = app.store.clone() {
@@ -608,26 +954,66 @@ impl App {
         self.tabs = tabs;
     }
 
-    /// (título corto, con cambios, activa) de cada pestaña, en orden.
+    /// (título, con cambios, activa) de cada pestaña virtual, en orden.
     pub fn tab_titles(&self) -> Vec<(String, bool, bool)> {
-        self.tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let e = if i == self.tab {
-                    &self.editor
-                } else {
-                    t.as_ref().unwrap_or(&self.editor)
-                };
-                let name = e
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "[sin nombre]".into());
-                (name, e.dirty, i == self.tab)
-            })
-            .collect()
+        let mut titles = Vec::new();
+        if let Some(chat) = self
+            .open_chat
+            .and_then(|id| self.chats.iter().find(|chat| chat.id == id))
+        {
+            titles.push((chat.title.clone(), false, self.chat_tab_active));
+        }
+        #[cfg(unix)]
+        titles.extend(self.remote_tabs.iter().enumerate().map(|(index, tab)| {
+            (
+                format!("↗ {}", tab.title()),
+                false,
+                self.remote_tab_active == Some(index),
+            )
+        }));
+        titles.extend(self.tabs.iter().enumerate().map(|(i, t)| {
+            let e = if i == self.tab {
+                &self.editor
+            } else {
+                t.as_ref().unwrap_or(&self.editor)
+            };
+            let name = e
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "[sin nombre]".into());
+            (name, e.dirty, i == self.tab)
+        }));
+        titles
+    }
+
+    fn select_virtual_tab(&mut self, index: usize) {
+        let chat_count = usize::from(self.open_chat.is_some());
+        if chat_count > 0 && index == 0 {
+            self.chat_tab_active = true;
+            #[cfg(unix)]
+            {
+                self.remote_tab_active = None;
+            }
+            return;
+        }
+        let mut index = index.saturating_sub(chat_count);
+        #[cfg(unix)]
+        {
+            if index < self.remote_tabs.len() {
+                self.chat_tab_active = false;
+                self.remote_tab_active = Some(index);
+                return;
+            }
+            index = index.saturating_sub(self.remote_tabs.len());
+        }
+        self.chat_tab_active = false;
+        #[cfg(unix)]
+        {
+            self.remote_tab_active = None;
+        }
+        self.switch_tab(index);
     }
 
     fn after_editor_swap(&mut self) {
@@ -645,6 +1031,10 @@ impl App {
         }
         if i == self.tab {
             self.chat_tab_active = false;
+            #[cfg(unix)]
+            {
+                self.remote_tab_active = None;
+            }
             return;
         }
         self.persist_tick(true);
@@ -655,26 +1045,25 @@ impl App {
         self.tabs[self.tab] = Some(cur);
         self.tab = i;
         self.chat_tab_active = false;
+        #[cfg(unix)]
+        {
+            self.remote_tab_active = None;
+        }
         self.after_editor_swap();
     }
 
     fn cycle_editor_tab(&mut self, delta: isize) {
-        let has_chat = self.open_chat.is_some();
-        let count = self.tabs.len() + usize::from(has_chat);
+        let count = self.tab_titles().len();
         if count <= 1 {
             return;
         }
-        let current = if has_chat && self.chat_tab_active {
-            0
-        } else {
-            self.tab + usize::from(has_chat)
-        };
+        let current = self
+            .tab_titles()
+            .iter()
+            .position(|(_, _, active)| *active)
+            .unwrap_or(0);
         let next = (current as isize + delta).rem_euclid(count as isize) as usize;
-        if has_chat && next == 0 {
-            self.chat_tab_active = true;
-        } else {
-            self.switch_tab(next - usize::from(has_chat));
-        }
+        self.select_virtual_tab(next);
     }
 
     /// Ctrl+W cierra la pestaña, o pide confirmación antes de eliminar el chat activo.
@@ -683,6 +1072,11 @@ impl App {
             if let Some(id) = self.open_chat {
                 self.request_delete_chat(id);
             }
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(index) = self.remote_tab_active {
+            self.close_remote_tab(index);
             return;
         }
         if self.editor.dirty && !self.close_armed {
@@ -709,6 +1103,192 @@ impl App {
             }
         }
         self.after_editor_swap();
+    }
+
+    #[cfg(unix)]
+    fn close_remote_tab(&mut self, index: usize) {
+        if index >= self.remote_tabs.len() {
+            return;
+        }
+        self.remote_tabs.remove(index);
+        self.remote_tab_active = if self.remote_tabs.is_empty() {
+            None
+        } else {
+            Some(index.min(self.remote_tabs.len() - 1))
+        };
+        self.chat_tab_active = false;
+        self.notice = "Pestaña remota cerrada; la sesión sigue viva en el worker".into();
+    }
+
+    #[cfg(unix)]
+    pub fn poll_remote(&mut self) -> bool {
+        let mut changed = false;
+        for tab in &mut self.remote_tabs {
+            while let Ok(event) = tab.connection.events.try_recv() {
+                match event {
+                    crate::daemon::RemoteEvent::Created(session) => {
+                        tab.session = Some(session);
+                        changed = true;
+                    }
+                    crate::daemon::RemoteEvent::Attached {
+                        session,
+                        replay,
+                        exit_code,
+                        interrupted,
+                    } => {
+                        let mut session = session;
+                        session.interrupted = interrupted;
+                        tab.session = Some(session);
+                        tab.parser.process(&replay);
+                        tab.exit_code = exit_code;
+                        changed = true;
+                    }
+                    crate::daemon::RemoteEvent::Output(bytes) => {
+                        tab.parser.process(&bytes);
+                        tab.scroll = 0;
+                        changed = true;
+                    }
+                    crate::daemon::RemoteEvent::Exited(code) => {
+                        tab.exit_code = code;
+                        changed = true;
+                    }
+                    crate::daemon::RemoteEvent::Error(error) => {
+                        tab.error = Some(error);
+                        changed = true;
+                    }
+                    crate::daemon::RemoteEvent::Sessions(_)
+                    | crate::daemon::RemoteEvent::Killed(_) => {}
+                }
+            }
+        }
+
+        let mut index = 0;
+        while index < self.remote_operations.len() {
+            match self.remote_operations[index].connection.events.try_recv() {
+                Ok(crate::daemon::RemoteEvent::Sessions(sessions)) => {
+                    let host = self.remote_operations[index].host.clone();
+                    self.notice = if sessions.is_empty() {
+                        format!("No hay sesiones en {host}")
+                    } else {
+                        let list = sessions
+                            .iter()
+                            .map(|session| {
+                                format!(
+                                    "{} · {} · {}",
+                                    session.id,
+                                    session.title,
+                                    if session.interrupted {
+                                        "interrumpida"
+                                    } else if session.exit_code.is_some() {
+                                        "terminada"
+                                    } else {
+                                        "activa"
+                                    }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        format!("Sesiones en {host}:\n{list}")
+                    };
+                    self.remote_operations.remove(index);
+                    changed = true;
+                }
+                Ok(crate::daemon::RemoteEvent::Killed(id)) => {
+                    let host = self.remote_operations[index].host.clone();
+                    self.notice = format!("Sesión {id} terminada en {host}");
+                    self.remote_operations.remove(index);
+                    changed = true;
+                }
+                Ok(crate::daemon::RemoteEvent::Error(error)) => {
+                    self.notice = format!("Error remoto: {error}");
+                    self.remote_operations.remove(index);
+                    changed = true;
+                }
+                Ok(_) => {
+                    self.remote_operations.remove(index);
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.remote_operations.remove(index);
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => index += 1,
+            }
+        }
+        changed
+    }
+
+    #[cfg(not(unix))]
+    pub fn poll_remote(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn open_remote_prompt(&mut self) {
+        self.remote_prompt = Some(String::new());
+        self.focus(Panel::Editor);
+    }
+
+    #[cfg(unix)]
+    fn remote_prompt_key(&mut self, key: KeyEvent) {
+        let Some(prompt) = self.remote_prompt.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => self.remote_prompt = None,
+            KeyCode::Enter => {
+                let input = self.remote_prompt.take().unwrap_or_default();
+                match parse_remote_action(&input) {
+                    Ok((host, action)) => {
+                        match crate::daemon::start_tui_remote(host.clone(), action.clone()) {
+                            Ok(connection) => match action {
+                                crate::daemon::RemoteAction::List
+                                | crate::daemon::RemoteAction::Kill(_) => {
+                                    self.remote_operations
+                                        .push(RemoteOperation { host, connection });
+                                    self.notice = "Conectando al worker remoto…".into();
+                                }
+                                _ => {
+                                    let index = self.remote_tabs.len();
+                                    self.remote_tabs.push(RemoteTab::new(host, connection));
+                                    self.remote_tab_active = Some(index);
+                                    self.chat_tab_active = false;
+                                    self.focus(Panel::Editor);
+                                }
+                            },
+                            Err(error) => {
+                                self.notice = format!("No se pudo iniciar conexión remota: {error}")
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.remote_prompt = Some(input);
+                        self.notice = error;
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                prompt.pop();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                prompt.push(ch);
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(unix)]
+    fn remote_key(&mut self, key: KeyEvent) {
+        let Some(index) = self.remote_tab_active else {
+            return;
+        };
+        if let Some(tab) = self.remote_tabs.get(index) {
+            let app_cursor = tab.parser.screen().application_cursor();
+            if let Some(bytes) = remote_key_bytes(key, app_cursor) {
+                tab.connection
+                    .send(crate::daemon::RemoteControl::Input(bytes));
+            }
+        }
     }
 
     /// Hay cambios sin guardar en alguna pestaña.
@@ -860,6 +1440,14 @@ impl App {
         for job in &self.chat_jobs {
             job.cancel();
         }
+        #[cfg(unix)]
+        {
+            for tab in &self.remote_tabs {
+                tab.connection.send(crate::daemon::RemoteControl::Detach);
+            }
+            self.remote_tabs.clear();
+            self.remote_operations.clear();
+        }
         // Lo que alcanzó a escribir el agente queda guardado, con la nota.
         if let Some(store) = &self.store {
             for job in &self.chat_jobs {
@@ -912,11 +1500,26 @@ impl App {
             || (self.active_panel == Panel::Editor
                 && self.open_chat.is_some()
                 && self.chat_tab_active)
+            || cfg!(unix) && self.remote_tab_is_active()
+    }
+
+    #[cfg(unix)]
+    fn remote_tab_is_active(&self) -> bool {
+        self.active_panel == Panel::Editor && self.remote_tab_active.is_some()
+    }
+
+    #[cfg(not(unix))]
+    fn remote_tab_is_active(&self) -> bool {
+        false
     }
 
     /// Qué ventanas están abiertas: si cambia, se redibuja toda la pantalla para no
     /// dejar restos de lo que había debajo.
     pub fn overlay_sig(&self) -> u16 {
+        #[cfg(unix)]
+        let remote_prompt_open = self.remote_prompt.is_some();
+        #[cfg(not(unix))]
+        let remote_prompt_open = false;
         [
             self.show_help,
             self.intro,
@@ -931,6 +1534,7 @@ impl App {
             self.plugin_ui.is_some(),
             self.confirming(),
             self.prompt.is_some(),
+            remote_prompt_open,
         ]
         .iter()
         .enumerate()
@@ -1158,6 +1762,10 @@ impl App {
         self.composer_dirty_at = None;
         self.show_agent_pty = false;
         self.chat_tab_active = true;
+        #[cfg(unix)]
+        {
+            self.remote_tab_active = None;
+        }
         self.focus(Panel::Editor);
     }
 
@@ -1238,7 +1846,80 @@ impl App {
         if text.is_empty() {
             return;
         }
+        if text == "/run" {
+            self.notice = "Uso: /run <encargo> · crea una ejecución persistente".into();
+            return;
+        }
+        if let Some(prompt) = text.strip_prefix("/run ") {
+            self.create_persistent_run(id, prompt);
+            return;
+        }
+        if text == "/approve" || text == "/reject" {
+            self.composer.clear();
+            self.touch_composer();
+            if let Some(store) = &self.store {
+                store.chat_draft(id, "");
+            }
+            if text == "/approve" {
+                self.approve_persistent_task(id);
+            } else {
+                self.reject_persistent_task(id);
+            }
+            return;
+        }
         self.start_turn(id, text, true);
+    }
+
+    fn create_persistent_run(&mut self, chat_id: i64, prompt: &str) {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            self.notice = "Uso: /run <encargo> · indica qué debe hacer el agente".into();
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            self.notice = "Las ejecuciones persistentes requieren almacenamiento SQLite".into();
+            return;
+        };
+        let Some(agent) = self
+            .chats
+            .iter()
+            .find(|chat| chat.id == chat_id)
+            .map(|chat| chat.agent.clone())
+        else {
+            self.notice = "No se encontró el agente del chat actual".into();
+            return;
+        };
+        let title: String = prompt
+            .lines()
+            .next()
+            .unwrap_or(prompt)
+            .trim()
+            .chars()
+            .take(42)
+            .collect();
+        let title = if title.is_empty() {
+            "Ejecución persistente".to_string()
+        } else {
+            title
+        };
+        let run_id = store.create_run(&title, prompt);
+        let planning_task = format!("{PLAN_TASK_MARKER}{prompt}");
+        store.create_task(
+            run_id,
+            "Descomponer encargo",
+            &planning_task,
+            Some(&agent),
+            &[],
+        );
+        if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == chat_id) {
+            chat.draft.clear();
+        }
+        self.composer.clear();
+        self.draft_saved.clear();
+        self.composer_dirty_at = None;
+        store.chat_draft(chat_id, "");
+        store.flush();
+        self.notice = format!("Ejecución #{run_id} guardada; el agente la descompondrá en tareas");
     }
 
     /// El último mensaje del chat es tuyo y no tiene respuesta (se cerró la app o la PC).
@@ -1352,10 +2033,14 @@ impl App {
                 prior.remove(pos);
             }
         }
-        let mut with_files = crate::chat::attach_mentions(&self.tree.root, &text);
+        let workspace = self
+            .worktree_of(id)
+            .map(|worktree| worktree.dir)
+            .unwrap_or_else(|| self.tree.root.clone());
+        let mut with_files = crate::chat::attach_mentions(&workspace, &text);
         // Primer mensaje del chat: van las reglas del proyecto (ZK.md), si las hay.
         if session.is_none() && !prior.iter().any(|(role, _)| role == "user") {
-            with_files = crate::rules::with_rules(&self.tree.root, &with_files);
+            with_files = crate::rules::with_rules(&workspace, &with_files);
         }
         let prompt = crate::chat::compose_prompt(&prior, &with_files, session.is_some());
         let preset = PRESETS.iter().find(|p| p.command == agent).map(|p| p.name);
@@ -1400,6 +2085,7 @@ impl App {
             }
             None => (self.tree.root.clone(), self.checkpoints()),
         };
+        let remote_job = self.task_remote_jobs.get(&id).cloned();
         self.chat_jobs.push(crate::chat::start(
             id,
             &agent,
@@ -1411,6 +2097,7 @@ impl App {
             mcp_path,
             codex_mcp_args,
             local_config,
+            remote_job,
         ));
         let label = agent
             .strip_prefix("local:")
@@ -1444,7 +2131,15 @@ impl App {
                 self.start_turn(confirm.chat_id, confirm.text, confirm.record);
             }
             KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                self.mcp_confirm = None;
+                let chat_id = self.mcp_confirm.take().map(|confirm| confirm.chat_id);
+                if let Some(chat_id) = chat_id {
+                    self.finish_scheduled_task(
+                        chat_id,
+                        crate::persist::TaskStatus::Blocked,
+                        None,
+                        Some("La conexión MCP no fue aprobada"),
+                    );
+                }
                 self.notice = "Conexión MCP cancelada; el mensaje sigue en el borrador".into();
             }
             _ => {
@@ -1452,6 +2147,257 @@ impl App {
                     self.notice = confirm.message.clone();
                 }
             }
+        }
+    }
+
+    fn schedule_tasks(&mut self) -> bool {
+        let Some(store) = self.store.clone() else {
+            return false;
+        };
+        let other_chat_running = self
+            .chat_jobs
+            .iter()
+            .any(|job| !self.task_jobs.contains_key(&job.chat_id));
+        let parallel_supported = crate::parallel::supports_parallel(&self.tree.root);
+        let mcp_config = crate::mcp::Config::load(&self.tree.root).ok();
+        let mcp_configured = mcp_config.as_ref().is_some_and(|config| !config.is_empty());
+        let mcp_requires_approval = mcp_config
+            .as_ref()
+            .filter(|config| !config.is_empty())
+            .is_some_and(|config| self.mcp_approved.get(&self.tree.root) != Some(config));
+        let (remote_workers, remote_capacity) = if mcp_configured {
+            (Vec::new(), 0)
+        } else {
+            match crate::remote::Config::load(&self.tree.root) {
+                Ok(config) => {
+                    let capacity = config.capacity();
+                    (config.workers, capacity)
+                }
+                Err(error) => {
+                    self.notice = format!("Configuración de workers SSH inválida: {error}");
+                    (Vec::new(), 0)
+                }
+            }
+        };
+        let max_running = if other_chat_running || self.mcp_confirm.is_some() {
+            0
+        } else if !parallel_supported {
+            if store.load_runs().iter().any(|run| {
+                run.tasks.iter().any(|task| {
+                    matches!(
+                        task.status,
+                        crate::persist::TaskStatus::Pending
+                            | crate::persist::TaskStatus::Ready
+                            | crate::persist::TaskStatus::Failed
+                    )
+                })
+            }) {
+                self.notice = "Las tareas persistentes necesitan un repo Git con un commit para ejecutarse aisladas".into();
+            }
+            0
+        } else if mcp_requires_approval {
+            1
+        } else {
+            SCHEDULER_MAX_RUNNING + remote_capacity
+        };
+        let tasks = match store.schedule_ready_tasks(max_running) {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                self.notice = format!("No se pudieron programar tareas: {error}");
+                return false;
+            }
+        };
+        let mut changed = false;
+        for task in tasks {
+            let run = store.load_run(task.run_id);
+            let is_planning_task = task.description.starts_with(PLAN_TASK_MARKER);
+            let chat_id = -task.id;
+            let title = format!("Tarea: {}", task.title.chars().take(36).collect::<String>());
+            let fallback_agent = self
+                .open_chat
+                .and_then(|id| self.chats.iter().find(|chat| chat.id == id))
+                .map(|chat| chat.agent.clone())
+                .unwrap_or_else(|| {
+                    PRESETS
+                        .first()
+                        .map(|preset| preset.command.to_string())
+                        .unwrap_or_else(|| "junie".into())
+                });
+            let agent = task
+                .agent
+                .clone()
+                .filter(|agent| {
+                    agent.starts_with("local:")
+                        || PRESETS.iter().any(|preset| preset.command == agent)
+                })
+                .unwrap_or(fallback_agent);
+            let remote_worker = choose_remote_worker(
+                &remote_workers,
+                &self.task_remote_jobs,
+                self.task_jobs
+                    .len()
+                    .saturating_sub(self.task_remote_jobs.len()),
+                &agent,
+            );
+
+            if !self.chats.iter().any(|chat| chat.id == chat_id) {
+                let existing = store
+                    .load_chats()
+                    .into_iter()
+                    .find(|chat| chat.id == chat_id);
+                self.chats.push(existing.unwrap_or(StoredChat {
+                    id: chat_id,
+                    agent: agent.clone(),
+                    title: title.clone(),
+                    cli_session: None,
+                    draft: String::new(),
+                    messages: Vec::new(),
+                }));
+            }
+            let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == chat_id) else {
+                store.update_task(
+                    task.id,
+                    crate::persist::TaskStatus::Failed,
+                    None,
+                    Some("No se pudo crear el chat de la tarea"),
+                );
+                store.flush();
+                continue;
+            };
+            chat.agent = agent.clone();
+            if chat.messages.is_empty() {
+                chat.title = title;
+            }
+            let chat_title = chat.title.clone();
+            let session = chat.cli_session.clone();
+            let draft = chat.draft.clone();
+            let previous_worktree = self.worktree_of(chat_id);
+            let worktree = if parallel_supported {
+                let key = format!("task-{}-attempt-{}", task.id, task.attempts);
+                match crate::parallel::create(&self.tree.root, &self.data, task.run_id, &key) {
+                    Ok(worktree) => Some(worktree),
+                    Err(error) => {
+                        store.update_task(
+                            task.id,
+                            crate::persist::TaskStatus::Failed,
+                            None,
+                            Some(&format!("No se pudo aislar la tarea: {error}")),
+                        );
+                        store.flush();
+                        self.notice = format!("No se pudo aislar «{}»: {error}", task.title);
+                        changed = true;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let remote_job = match (remote_worker, worktree.as_ref()) {
+                (Some(worker), Some(worktree)) => match crate::remote::job(
+                    worker,
+                    &self.tree.root,
+                    &worktree.wt,
+                    &worktree.dir,
+                    task.run_id,
+                    task.id,
+                    task.attempts,
+                ) {
+                    Ok(job) => Some(job),
+                    Err(error) => {
+                        self.notice = format!(
+                            "No se pudo preparar el worker remoto; se usará la máquina local: {error}"
+                        );
+                        None
+                    }
+                },
+                _ => None,
+            };
+            if let Some(job) = remote_job {
+                self.task_remote_jobs.insert(chat_id, job);
+            } else {
+                self.task_remote_jobs.remove(&chat_id);
+            }
+            self.save_task_worktree(chat_id, worktree.as_ref());
+            if let Some(previous) = previous_worktree {
+                let retained = worktree
+                    .as_ref()
+                    .is_some_and(|current| current.wt == previous.wt);
+                if !retained {
+                    crate::parallel::remove(&previous);
+                }
+            }
+            store.upsert_chat(chat_id, &agent, &chat_title, session.as_deref(), &draft);
+            store.flush();
+
+            let mut prompt = if is_planning_task {
+                run.as_ref()
+                    .map(|run| planning_prompt(&run.prompt))
+                    .unwrap_or_else(|| {
+                        planning_prompt(
+                            task.description
+                                .strip_prefix(PLAN_TASK_MARKER)
+                                .unwrap_or(&task.description),
+                        )
+                    })
+            } else {
+                match run {
+                    Some(run) if run.prompt != task.description => format!(
+                        "Objetivo global:\n{}\n\nTarea ({}):\n{}",
+                        run.prompt, task.title, task.description
+                    ),
+                    _ => task.description.clone(),
+                }
+            };
+            if !is_planning_task && task.attempts > 1 {
+                if let Some(previous) = &task.result {
+                    prompt.push_str("\n\nEl intento anterior no pasó. Revisa este resultado y sus diagnósticos; corrige el problema antes de terminar:\n");
+                    prompt.push_str(previous);
+                }
+            }
+            let record = !self.unanswered(chat_id);
+            self.task_jobs
+                .insert(chat_id, (task.run_id, task.id, is_planning_task));
+            self.start_turn(chat_id, prompt, record);
+            let waiting_for_approval = self
+                .mcp_confirm
+                .as_ref()
+                .is_some_and(|confirm| confirm.chat_id == chat_id);
+            let started = self.chat_jobs.iter().any(|job| job.chat_id == chat_id);
+            if !started && !waiting_for_approval {
+                let error = self.notice.clone();
+                self.finish_scheduled_task(
+                    chat_id,
+                    crate::persist::TaskStatus::Blocked,
+                    None,
+                    Some(&error),
+                );
+            } else if started {
+                let worker = self
+                    .task_remote_jobs
+                    .get(&chat_id)
+                    .map(|job| format!(" en {}", job.worker.name))
+                    .unwrap_or_default();
+                self.notice = format!("Tarea persistente «{}» en ejecución{worker}", task.title);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn finish_scheduled_task(
+        &mut self,
+        chat_id: i64,
+        status: crate::persist::TaskStatus,
+        result: Option<&str>,
+        error: Option<&str>,
+    ) {
+        self.task_remote_jobs.remove(&chat_id);
+        let Some((_, task_id, _)) = self.task_jobs.remove(&chat_id) else {
+            return;
+        };
+        if let Some(store) = &self.store {
+            store.update_task(task_id, status, result, error);
+            store.flush();
         }
     }
 
@@ -1468,11 +2414,18 @@ impl App {
                 }
                 crate::chat::Poll::Done(r) => {
                     let id = self.chat_jobs.remove(i).chat_id;
+                    self.task_remote_jobs.remove(&id);
                     done.push((id, r));
                     changed = true;
                 }
                 crate::chat::Poll::Gone => {
-                    self.chat_jobs.remove(i);
+                    let id = self.chat_jobs.remove(i).chat_id;
+                    self.finish_scheduled_task(
+                        id,
+                        crate::persist::TaskStatus::Failed,
+                        None,
+                        Some("El proceso del agente terminó sin entregar una respuesta"),
+                    );
                     changed = true;
                 }
             }
@@ -1480,11 +2433,327 @@ impl App {
         for (id, r) in done {
             self.finish_turn(id, r);
         }
+        changed |= self.poll_task_validations();
+        if self.last_scheduler_tick.elapsed() >= SCHEDULER_EVERY {
+            self.last_scheduler_tick = Instant::now();
+            changed |= self.schedule_tasks();
+        }
         changed
+    }
+
+    fn poll_task_validations(&mut self) -> bool {
+        let ids: Vec<i64> = self.task_validation_jobs.keys().copied().collect();
+        let mut finished = Vec::new();
+        for id in ids {
+            let result = self
+                .task_validation_jobs
+                .get(&id)
+                .map(|job| job.rx.try_recv());
+            match result {
+                Some(Ok(report)) => {
+                    if let Some(job) = self.task_validation_jobs.remove(&id) {
+                        finished.push((id, job, Ok(report)));
+                    }
+                }
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    if let Some(job) = self.task_validation_jobs.remove(&id) {
+                        finished.push((
+                            id,
+                            job,
+                            Err("El proceso de validación terminó sin entregar un informe".into()),
+                        ));
+                    }
+                }
+                Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+            }
+        }
+        let changed = !finished.is_empty();
+        for (chat_id, job, result) in finished {
+            self.finish_task_validation(chat_id, job, result);
+        }
+        changed
+    }
+
+    fn finish_task_validation(
+        &mut self,
+        chat_id: i64,
+        job: PendingTaskValidation,
+        result: Result<crate::validation::Report, String>,
+    ) {
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                let record = serde_json::json!({
+                    "agent_result": job.agent_result,
+                    "validation_error": error,
+                })
+                .to_string();
+                if let Some(store) = &self.store {
+                    store.update_task(
+                        job.task_id,
+                        crate::persist::TaskStatus::Failed,
+                        Some(&record),
+                        Some("La validación no entregó un informe"),
+                    );
+                    store.flush();
+                }
+                self.notice =
+                    "La validación falló antes de generar un informe; la tarea se reintentará"
+                        .into();
+                return;
+            }
+        };
+        let record = task_result_record(&job.agent_result, Some(&report));
+        if !report.passed() {
+            let error = format!("Fallaron las validaciones:\n{}", report.failure_summary());
+            if let Some(store) = &self.store {
+                store.update_task(
+                    job.task_id,
+                    crate::persist::TaskStatus::Failed,
+                    Some(&record),
+                    Some(&error),
+                );
+                store.flush();
+            }
+            self.notice = format!(
+                "Validación fallida; se reintentará la tarea: {}",
+                report.failure_summary()
+            );
+            return;
+        }
+        if job.require_approval {
+            if let Some(store) = &self.store {
+                store.update_task(
+                    job.task_id,
+                    crate::persist::TaskStatus::Reviewing,
+                    Some(&record),
+                    None,
+                );
+                store.flush();
+            }
+            self.notice = "Validaciones correctas; falta aprobación. Usa /approve para promover o /reject para descartar".into();
+            return;
+        }
+        self.promote_persistent_task(chat_id, job.task_id, &record);
+    }
+
+    fn promote_persistent_task(&mut self, chat_id: i64, task_id: i64, result: &str) {
+        let integration = match (self.worktree_of(chat_id), self.shadow_for_root()) {
+            (Some(worktree), Some(main)) if !worktree.integrated => {
+                crate::parallel::bring_task(&worktree, &self.data, &main)
+                    .map(|count| (worktree, count))
+            }
+            (Some(worktree), _) if worktree.integrated => {
+                Err("Los cambios de esta tarea ya están integrados".into())
+            }
+            (None, _) => Err("La tarea no tiene un worktree que promover".into()),
+            _ => Err("No se pudieron abrir los puntos de restauración del repo".into()),
+        };
+        match integration {
+            Ok((mut worktree, count)) => {
+                worktree.integrated = true;
+                self.save_task_worktree(chat_id, Some(&worktree));
+                if let Some(store) = &self.store {
+                    store.update_task(
+                        task_id,
+                        crate::persist::TaskStatus::Completed,
+                        Some(result),
+                        None,
+                    );
+                    store.flush();
+                }
+                let open: Vec<PathBuf> = self
+                    .tabs
+                    .iter()
+                    .flatten()
+                    .chain(std::iter::once(&self.editor))
+                    .filter_map(|editor| editor.path.clone())
+                    .collect();
+                self.reload_files(&open);
+                self.tree.refresh();
+                self.notice = format!("Tarea validada y promovida: {count} archivos integrados");
+            }
+            Err(error) => {
+                let error = format!("No se pudieron integrar los cambios: {error}");
+                if let Some(store) = &self.store {
+                    store.update_task(
+                        task_id,
+                        crate::persist::TaskStatus::Failed,
+                        Some(result),
+                        Some(&error),
+                    );
+                    store.flush();
+                }
+                self.notice = error;
+            }
+        }
+    }
+
+    fn approve_persistent_task(&mut self, chat_id: i64) {
+        let Some(store) = self.store.clone() else {
+            self.notice = "No hay almacenamiento de tareas persistentes".into();
+            return;
+        };
+        store.flush();
+        let Some(task_id) = chat_id.checked_neg() else {
+            self.notice = "Este chat no corresponde a una tarea persistente".into();
+            return;
+        };
+        let task = store
+            .load_runs()
+            .into_iter()
+            .flat_map(|run| run.tasks)
+            .find(|task| task.id == task_id);
+        let Some(task) = task.filter(|task| task.status == crate::persist::TaskStatus::Reviewing)
+        else {
+            self.notice = "Esta tarea no está esperando aprobación".into();
+            return;
+        };
+        let result = task.result.unwrap_or_default();
+        self.promote_persistent_task(chat_id, task_id, &result);
+    }
+
+    fn reject_persistent_task(&mut self, chat_id: i64) {
+        let Some(store) = self.store.clone() else {
+            self.notice = "No hay almacenamiento de tareas persistentes".into();
+            return;
+        };
+        store.flush();
+        let Some(task_id) = chat_id.checked_neg() else {
+            self.notice = "Este chat no corresponde a una tarea persistente".into();
+            return;
+        };
+        let task = store
+            .load_runs()
+            .into_iter()
+            .flat_map(|run| run.tasks)
+            .find(|task| task.id == task_id);
+        let Some(task) = task.filter(|task| task.status == crate::persist::TaskStatus::Reviewing)
+        else {
+            self.notice = "Esta tarea no está esperando aprobación".into();
+            return;
+        };
+        store.update_task(
+            task_id,
+            crate::persist::TaskStatus::Cancelled,
+            task.result.as_deref(),
+            Some("Rechazada por el usuario"),
+        );
+        store.flush();
+        if let Some(worktree) = self.worktree_of(chat_id) {
+            crate::parallel::remove(&worktree);
+            self.save_task_worktree(chat_id, None);
+        }
+        self.notice = "Tarea rechazada; sus cambios aislados se descartaron".into();
     }
 
     /// Guarda la respuesta de un turno terminado y el resumen de cambios, si los hubo.
     fn finish_turn(&mut self, id: i64, result: crate::chat::TurnResult) {
+        let task_job = self.task_jobs.remove(&id);
+        let mut task_status = if result.failed {
+            crate::persist::TaskStatus::Failed
+        } else {
+            crate::persist::TaskStatus::Completed
+        };
+        let mut task_result = (!result.failed).then(|| result.text.clone());
+        let mut task_error = result.failed.then(|| result.text.clone());
+        let mut defer_task_update = false;
+        if !result.failed {
+            if let Some((run_id, task_id, false)) = task_job {
+                match crate::validation::Config::load(&self.tree.root) {
+                    Err(error) => {
+                        task_status = crate::persist::TaskStatus::Failed;
+                        task_error = Some(format!("Configuración de validación inválida: {error}"));
+                    }
+                    Ok(config) if config.commands.is_empty() => {
+                        task_status = crate::persist::TaskStatus::Reviewing;
+                        task_result = Some(task_result_record(&result.text, None));
+                        task_error = None;
+                        self.notice = "Sin validaciones configuradas: la tarea espera aprobación. Usa /approve o /reject".into();
+                    }
+                    Ok(config) => {
+                        if let Some(worktree) = self.worktree_of(id) {
+                            let root = worktree.dir;
+                            let require_approval = config.requires_approval();
+                            let (tx, rx) = mpsc::channel();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(crate::validation::execute(&root, &config));
+                            });
+                            self.task_validation_jobs.insert(
+                                id,
+                                PendingTaskValidation {
+                                    task_id,
+                                    agent_result: result.text.clone(),
+                                    require_approval,
+                                    rx,
+                                },
+                            );
+                            defer_task_update = true;
+                        } else {
+                            task_status = crate::persist::TaskStatus::Blocked;
+                            task_error = Some("La tarea no tiene un worktree aislado; no se puede validar ni promover de forma segura".into());
+                        }
+                    }
+                }
+                let _ = run_id;
+            }
+        }
+        let mut plan_persisted = false;
+        if let Some((run_id, task_id, true)) = task_job {
+            if !result.failed {
+                match parse_task_plan(&result.text) {
+                    Ok(tasks) => {
+                        let agent = self
+                            .chats
+                            .iter()
+                            .find(|chat| chat.id == id)
+                            .map(|chat| chat.agent.clone());
+                        match (self.store.as_ref(), agent) {
+                            (Some(store), Some(agent)) => match store.complete_task_plan(
+                                run_id,
+                                task_id,
+                                &result.text,
+                                &agent,
+                                tasks,
+                            ) {
+                                Ok(()) => plan_persisted = true,
+                                Err(error) => {
+                                    task_status = crate::persist::TaskStatus::Failed;
+                                    task_result = None;
+                                    task_error =
+                                        Some(format!("No se pudo guardar el plan: {error}"));
+                                }
+                            },
+                            _ => {
+                                task_status = crate::persist::TaskStatus::Failed;
+                                task_result = None;
+                                task_error = Some(
+                                    "No se encontró el agente o el almacenamiento del plan".into(),
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        task_status = crate::persist::TaskStatus::Failed;
+                        task_result = None;
+                        task_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some((_, task_id, _)) = task_job {
+            if !plan_persisted && !defer_task_update {
+                if let Some(store) = &self.store {
+                    store.update_task(
+                        task_id,
+                        task_status,
+                        task_result.as_deref(),
+                        task_error.as_deref(),
+                    );
+                    store.flush();
+                }
+            }
+        }
         let Some(c) = self.chats.iter_mut().find(|c| c.id == id) else {
             return;
         };
@@ -1571,6 +2840,47 @@ impl App {
             .iter()
             .find(|m| m.role == "worktree")
             .and_then(|m| crate::parallel::Worktree::from_body(&m.body))
+    }
+
+    fn save_task_worktree(&mut self, id: i64, worktree: Option<&crate::parallel::Worktree>) {
+        let old_body = self
+            .chats
+            .iter()
+            .find(|chat| chat.id == id)
+            .and_then(|chat| {
+                chat.messages
+                    .iter()
+                    .find(|message| message.role == "worktree")
+            })
+            .map(|message| message.body.clone());
+        let new_body = worktree.map(crate::parallel::Worktree::to_body);
+        if old_body.as_deref().filter(|body| !body.is_empty()) == new_body.as_deref() {
+            return;
+        }
+
+        if let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id) {
+            if let Some(message) = chat
+                .messages
+                .iter_mut()
+                .find(|message| message.role == "worktree")
+            {
+                message.body = new_body.clone().unwrap_or_default();
+            } else if let Some(body) = &new_body {
+                chat.messages.push(crate::persist::StoredMsg {
+                    role: "worktree".into(),
+                    body: body.clone(),
+                });
+            }
+        }
+
+        if let Some(store) = &self.store {
+            match (old_body, new_body) {
+                (Some(old), Some(new)) => store.chat_message_replace(id, "worktree", &old, &new),
+                (Some(old), None) => store.chat_message_replace(id, "worktree", &old, ""),
+                (None, Some(new)) => store.chat_message(id, "worktree", &new),
+                (None, None) => {}
+            }
+        }
     }
 
     /// Puntos de restauración del chat: los de su copia o los del repo.
@@ -1700,9 +3010,31 @@ impl App {
 
     /// T en la revisión de un chat en paralelo: trae al repo todo lo que hizo ese agente.
     fn bring_worktree(&mut self, id: i64) {
+        if id < 0 {
+            let status = self.store.as_ref().and_then(|store| {
+                store
+                    .load_runs()
+                    .into_iter()
+                    .flat_map(|run| run.tasks)
+                    .find(|task| task.id == id.saturating_neg())
+                    .map(|task| task.status)
+            });
+            if let Some(status) = status {
+                if status == crate::persist::TaskStatus::Reviewing {
+                    self.approve_persistent_task(id);
+                } else {
+                    self.notice = "Las tareas persistentes solo se promueven después de validarse y quedar en revisión".into();
+                }
+                return;
+            }
+        }
         let Some(w) = self.worktree_of(id) else {
             return;
         };
+        if w.integrated {
+            self.notice = "Los cambios de esta tarea ya están integrados".into();
+            return;
+        }
         let main = match self.shadow_for_root() {
             Some(s) => s,
             None => {
@@ -2375,6 +3707,16 @@ impl App {
             self.cycle_editor_tab(if delta > 0 { -1 } else { 1 });
         } else if panel == Panel::Editor && self.chat_tab_active && self.open_chat.is_some() {
             self.scroll_chat(delta);
+        } else if panel == Panel::Editor && self.remote_tab_active.is_some() {
+            if let Some(index) = self.remote_tab_active {
+                if let Some(tab) = self.remote_tabs.get_mut(index) {
+                    tab.scroll = if delta >= 0 {
+                        tab.scroll.saturating_add(delta as usize)
+                    } else {
+                        tab.scroll.saturating_sub(delta.unsigned_abs() as usize)
+                    };
+                }
+            }
         } else if panel == Panel::Editor {
             self.editor.scroll_view(-(delta as isize));
         } else if panel == Panel::Files {
@@ -2435,7 +3777,7 @@ impl App {
                 index,
             } => {
                 self.focus(Panel::Editor);
-                self.switch_tab(index);
+                self.select_virtual_tab(index);
             }
             ZoneKind::Tab { panel, index } => {
                 if panel == Panel::Agents && !self.show_agent_pty {
@@ -2456,6 +3798,10 @@ impl App {
             ZoneKind::ChatTab => {
                 self.focus(Panel::Editor);
                 self.chat_tab_active = true;
+                #[cfg(unix)]
+                {
+                    self.remote_tab_active = None;
+                }
             }
             ZoneKind::SwitchRepo(index) => {
                 if let Some(root) = self.open_roots.get(index) {
@@ -2517,6 +3863,29 @@ impl App {
         let Some(chat) = self.chats.iter().find(|chat| chat.id == id) else {
             return;
         };
+        if self.task_jobs.contains_key(&id) || self.task_validation_jobs.contains_key(&id) {
+            self.notice =
+                "No se puede cerrar una tarea mientras está ejecutándose o validándose".into();
+            return;
+        }
+        if id < 0 {
+            let waiting_for_approval = self.store.as_ref().is_some_and(|store| {
+                store
+                    .load_runs()
+                    .into_iter()
+                    .flat_map(|run| run.tasks)
+                    .any(|task| {
+                        task.id == id.saturating_neg()
+                            && task.status == crate::persist::TaskStatus::Reviewing
+                    })
+            });
+            if waiting_for_approval {
+                self.notice =
+                    "Esta tarea espera una decisión; usa /approve o /reject antes de cerrarla"
+                        .into();
+                return;
+            }
+        }
         self.chat_delete_confirm = Some(id);
         self.notice = format!(
             "¿Eliminar la conversación «{}» y todo su historial?\n\nEsta acción no se puede deshacer.",
@@ -2546,6 +3915,38 @@ impl App {
         if self.mcp_confirm.is_some() {
             return;
         }
+        #[cfg(unix)]
+        if self.remote_prompt.is_some() {
+            if let Some(prompt) = &mut self.remote_prompt {
+                prompt.push_str(text);
+            }
+            return;
+        }
+        #[cfg(unix)]
+        if self.remote_tab_is_active() {
+            if let Some(index) = self.remote_tab_active {
+                if let Some(tab) = self.remote_tabs.get(index) {
+                    let bracketed = tab.parser.screen().bracketed_paste();
+                    let mut data = if bracketed {
+                        let mut data = Vec::with_capacity(text.len() + 16);
+                        data.extend_from_slice(b"\x1b[200~");
+                        data.extend_from_slice(text.as_bytes());
+                        data.extend_from_slice(b"\x1b[201~");
+                        data
+                    } else {
+                        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+                    };
+                    while !data.is_empty() {
+                        let end = data.len().min(64 * 1024);
+                        let remainder = data.split_off(end);
+                        tab.connection
+                            .send(crate::daemon::RemoteControl::Input(data));
+                        data = remainder;
+                    }
+                }
+            }
+            return;
+        }
         if self.chat_delete_confirm.is_some() {
             return;
         }
@@ -2572,7 +3973,26 @@ impl App {
 
     /// Terminales, agentes y turnos de chat en marcha en este repo.
     pub fn sessions_alive(&self) -> usize {
-        self.terms.alive() + self.agents.alive() + self.chat_jobs.len()
+        let local = self.terms.alive() + self.agents.alive() + self.chat_jobs.len();
+        #[cfg(unix)]
+        {
+            local
+                + self
+                    .remote_tabs
+                    .iter()
+                    .filter(|tab| {
+                        tab.exit_code.is_none()
+                            && !tab
+                                .session
+                                .as_ref()
+                                .is_some_and(|session| session.interrupted)
+                    })
+                    .count()
+        }
+        #[cfg(not(unix))]
+        {
+            local
+        }
     }
 
     fn request_quit(&mut self) {
@@ -2599,7 +4019,10 @@ impl App {
 
     pub fn on_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let in_pty = self.active_panel.is_pty() && !self.show_help && self.launcher.is_none();
+        let remote_pty = self.remote_tab_is_active();
+        let in_pty = (self.active_panel.is_pty() || remote_pty)
+            && !self.show_help
+            && self.launcher.is_none();
         let is_quit = ctrl
             && match key.code {
                 KeyCode::Char('q') => true,
@@ -2697,6 +4120,12 @@ impl App {
             return;
         }
 
+        #[cfg(unix)]
+        if self.remote_prompt.is_some() {
+            self.remote_prompt_key(key);
+            return;
+        }
+
         if self.psearch_open
             && !(key.modifiers.contains(KeyModifiers::ALT) && key.code != KeyCode::Char('f'))
         {
@@ -2790,6 +4219,19 @@ impl App {
             || (self.active_panel == Panel::Agents && self.show_agent_pty);
         if ctrl && key.code == KeyCode::Char('p') && !in_shell {
             self.open_file_picker();
+            return;
+        }
+
+        #[cfg(unix)]
+        if self.remote_tab_is_active() {
+            match key.code {
+                KeyCode::Char('w') if ctrl => return self.close_editor_tab(),
+                KeyCode::Char(']') if ctrl => return self.close_editor_tab(),
+                KeyCode::PageUp if ctrl => return self.cycle_editor_tab(-1),
+                KeyCode::PageDown if ctrl => return self.cycle_editor_tab(1),
+                _ => {}
+            }
+            self.remote_key(key);
             return;
         }
 
@@ -3042,6 +4484,8 @@ impl App {
             Cmd::CloseTab => self.close_editor_tab(),
             Cmd::Theme => self.open_settings(),
             Cmd::NewTerminal => self.spawn_shell(),
+            #[cfg(unix)]
+            Cmd::Remote => self.open_remote_prompt(),
             Cmd::Rules => {
                 let path = self.tree.root.join(crate::rules::FILE);
                 if !path.exists() {
@@ -3627,6 +5071,8 @@ impl App {
             KeyCode::Char('f') => self.open_project_search(),
             KeyCode::Char('g') => self.open_git(),
             KeyCode::Char('a') => self.open_parallel(),
+            #[cfg(unix)]
+            KeyCode::Char('r') => self.open_remote_prompt(),
             KeyCode::Char('x') => self.open_palette(),
             KeyCode::Char('e') => self.next_diag(1),
             KeyCode::Char('E') => self.next_diag(-1),
@@ -3793,8 +5239,9 @@ impl App {
                 self.composer.push(c);
                 self.touch_composer();
                 // `@` al inicio de una palabra: elegir un archivo para mencionarlo.
-                let at_word = self.composer.len() == 1
-                    || self.composer[..self.composer.len() - 1].ends_with(char::is_whitespace);
+                let prefix_len = self.composer.len() - c.len_utf8();
+                let at_word =
+                    prefix_len == 0 || self.composer[..prefix_len].ends_with(char::is_whitespace);
                 if c == '@' && at_word {
                     self.open_mention_picker();
                 }
@@ -4139,6 +5586,506 @@ mod tests {
         d
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn remote_action_parser_handles_quoted_paths_and_commands() {
+        let (host, action) = parse_remote_action(
+            "build-box new --cwd '/tmp/project root' --title \"Claude Code\" -- claude --resume",
+        )
+        .unwrap();
+        assert_eq!(host, "build-box");
+        assert!(matches!(
+            action,
+            crate::daemon::RemoteAction::New { title, cwd, argv }
+                if title == "Claude Code"
+                    && cwd == "/tmp/project root"
+                    && argv == ["claude", "--resume"]
+        ));
+        assert!(matches!(
+            parse_remote_action("build-box attach 42").unwrap().1,
+            crate::daemon::RemoteAction::Attach(42)
+        ));
+        assert!(matches!(
+            parse_remote_action("build-box recover 42").unwrap().1,
+            crate::daemon::RemoteAction::Recover(42)
+        ));
+        assert!(parse_remote_action("build-box new --title 'sin cerrar").is_err());
+        assert!(parse_remote_action("build-box unknown").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_tab_is_part_of_virtual_tab_navigation() {
+        let mut app = App::new(std::env::temp_dir(), None, None, false);
+        app.remote_tabs.push(RemoteTab::new(
+            "build-box".into(),
+            crate::daemon::RemoteConnection::test_connection(),
+        ));
+        app.focus(Panel::Editor);
+        let remote_index = app
+            .tab_titles()
+            .iter()
+            .position(|(title, _, _)| title.contains("build-box"))
+            .unwrap();
+        app.select_virtual_tab(remote_index);
+        assert_eq!(app.remote_tab_active, Some(0));
+        assert!(app.remote_tab_is_active());
+        app.close_editor_tab();
+        assert!(app.remote_tabs.is_empty());
+        assert!(!app.remote_tab_is_active());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_key_conversion_preserves_utf8_and_control_sequences() {
+        assert_eq!(
+            remote_key_bytes(KeyEvent::new(KeyCode::Char('ñ'), KeyModifiers::NONE), false).unwrap(),
+            "ñ".as_bytes()
+        );
+        assert_eq!(
+            remote_key_bytes(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL,),
+                false
+            ),
+            Some(vec![3])
+        );
+        assert_eq!(
+            remote_key_bytes(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            remote_key_bytes(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), true),
+            Some(b"\x1bOA".to_vec())
+        );
+    }
+
+    #[test]
+    fn persistent_tasks_balance_between_local_and_ssh_workers() {
+        let worker = crate::remote::Worker {
+            name: "build-box".into(),
+            host: "build-box".into(),
+            slots: 2,
+        };
+        let local = HashMap::new();
+        assert!(choose_remote_worker(&[worker.clone()], &local, 0, "claude").is_none());
+        assert_eq!(
+            choose_remote_worker(&[worker.clone()], &local, 1, "claude")
+                .unwrap()
+                .name,
+            "build-box"
+        );
+
+        let remote_job = crate::remote::Job {
+            worker: worker.clone(),
+            local_root: PathBuf::from("/tmp/worktree"),
+            remote_relative: ".cache/zk-terminal/test".into(),
+            cwd_relative: PathBuf::new(),
+        };
+        let remote = HashMap::from([(1, remote_job)]);
+        assert!(choose_remote_worker(&[worker.clone()], &remote, 0, "claude").is_none());
+        assert!(choose_remote_worker(&[worker], &remote, 4, "claude").is_some());
+        assert!(choose_remote_worker(&[], &local, 0, "local:nemotron").is_none());
+    }
+
+    fn persistent_task_fixture(name: &str) -> (PathBuf, PathBuf, Store, App, i64, i64, i64) {
+        use std::process::Command;
+
+        let base = tmp(name);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success())
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "P"]);
+        git(&["config", "user.email", "p@e.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "inicio"]);
+        let repo = std::fs::canonicalize(repo).unwrap();
+        let store = Store::open_at(&base.join("zk.db"), &repo).unwrap();
+        let mut app = App::new(repo.clone(), None, Some(store.clone()), false);
+        app.data = base.join("datos");
+        let run_id = store.create_run("Prueba", "Tarea de prueba");
+        let task_id = store.create_task(run_id, "Tarea", "Completar tarea", None, &[]);
+        assert_eq!(store.schedule_ready_tasks(1).unwrap()[0].id, task_id);
+        let chat_id = -task_id;
+        store.upsert_chat(chat_id, PRESETS[0].command, "Tarea", None, "");
+        store.flush();
+
+        app.chats.push(StoredChat {
+            id: chat_id,
+            agent: PRESETS[0].command.into(),
+            title: "Tarea".into(),
+            cli_session: None,
+            draft: String::new(),
+            messages: Vec::new(),
+        });
+        let worktree = crate::parallel::create(&repo, &app.data, run_id, "fixture").unwrap();
+        app.save_task_worktree(chat_id, Some(&worktree));
+        app.task_jobs.insert(chat_id, (run_id, task_id, false));
+        (base, repo, store, app, run_id, task_id, chat_id)
+    }
+
+    #[test]
+    fn task_plan_parser_accepts_json_and_validates_dependencies() {
+        let plan = parse_task_plan(
+            r#"Plan propuesto:
+```json
+{"tasks":[
+  {"title":"Modelos","description":"Actualizar los modelos","depends_on":[]},
+  {"title":"Handlers","description":"Adaptar los handlers","depends_on":[0]}
+]}
+```"#,
+        )
+        .unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].title, "Modelos");
+        assert!(plan[0].dependencies.is_empty());
+        assert_eq!(plan[1].dependencies, vec![0]);
+
+        assert!(
+            parse_task_plan(r#"{"tasks":[{"title":"A","description":"a","depends_on":[1]}]}"#)
+                .is_err()
+        );
+        assert!(parse_task_plan(r#"{"tasks":[]}"#).is_err());
+    }
+
+    #[test]
+    fn persistent_run_command_creates_planning_task() {
+        let dir = tmp("persistent-run");
+        let store = Store::open_at(&dir.join("zk.db"), &dir).unwrap();
+        let mut app = App::new(dir.clone(), None, Some(store.clone()), false);
+        let agent = PRESETS[0].command;
+        app.chats.push(StoredChat {
+            id: 77,
+            agent: agent.into(),
+            title: "Prueba".into(),
+            cli_session: None,
+            draft: String::new(),
+            messages: Vec::new(),
+        });
+        app.open_chat = Some(77);
+        app.composer = "/run Actualiza el módulo de persistencia".into();
+        app.send_chat();
+
+        let runs = store.load_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].title, "Actualiza el módulo de persistencia");
+        assert_eq!(runs[0].status, crate::persist::RunStatus::Planning);
+        assert_eq!(runs[0].tasks.len(), 1);
+        assert_eq!(runs[0].tasks[0].status, crate::persist::TaskStatus::Pending);
+        assert_eq!(runs[0].tasks[0].title, "Descomponer encargo");
+        assert!(runs[0].tasks[0].description.starts_with(PLAN_TASK_MARKER));
+        assert!(runs[0].tasks[0]
+            .description
+            .ends_with("Actualiza el módulo de persistencia"));
+        assert!(app.composer.is_empty());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn task_without_validation_waits_for_approval_before_promotion() {
+        let (base, repo, store, mut app, run_id, task_id, chat_id) =
+            persistent_task_fixture("task-approval");
+        let worktree = app.worktree_of(chat_id).unwrap();
+        std::fs::write(worktree.dir.join("accepted.txt"), "approved\n").unwrap();
+
+        app.finish_turn(
+            chat_id,
+            crate::chat::TurnResult {
+                text: "Cambios preparados".into(),
+                session: None,
+                failed: false,
+                checkpoint: None,
+                usage: crate::chat::Usage::default(),
+            },
+        );
+        store.flush();
+        let pending = store.load_run(run_id).unwrap().tasks.remove(0);
+        assert_eq!(pending.status, crate::persist::TaskStatus::Reviewing);
+        assert!(!repo.join("accepted.txt").exists());
+
+        app.open_chat = Some(chat_id);
+        app.composer = "/approve".into();
+        app.send_chat();
+        store.flush();
+        let completed = store.load_run(run_id).unwrap().tasks.remove(0);
+        assert_eq!(completed.id, task_id);
+        assert_eq!(completed.status, crate::persist::TaskStatus::Completed);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("accepted.txt")).unwrap(),
+            "approved\n"
+        );
+        assert!(app.worktree_of(chat_id).unwrap().integrated);
+
+        app.close_chat(chat_id);
+        store.flush();
+        drop(app);
+        drop(store);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn task_review_shortcut_uses_persistent_approval_path() {
+        let (base, repo, store, mut app, run_id, task_id, chat_id) =
+            persistent_task_fixture("task-review-shortcut");
+        let worktree = app.worktree_of(chat_id).unwrap();
+        std::fs::write(worktree.dir.join("shortcut.txt"), "approved\n").unwrap();
+        app.finish_turn(
+            chat_id,
+            crate::chat::TurnResult {
+                text: "Cambios preparados".into(),
+                session: None,
+                failed: false,
+                checkpoint: None,
+                usage: crate::chat::Usage::default(),
+            },
+        );
+        app.bring_worktree(chat_id);
+        store.flush();
+
+        let task = store.load_run(run_id).unwrap().tasks.remove(0);
+        assert_eq!(task.id, task_id);
+        assert_eq!(task.status, crate::persist::TaskStatus::Completed);
+        assert!(app.worktree_of(chat_id).unwrap().integrated);
+        assert!(repo.join("shortcut.txt").is_file());
+
+        app.close_chat(chat_id);
+        store.flush();
+        drop(app);
+        drop(store);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn rejecting_persistent_task_cancels_its_run() {
+        let (base, repo, store, mut app, run_id, task_id, chat_id) =
+            persistent_task_fixture("task-rejection");
+        let worktree = app.worktree_of(chat_id).unwrap();
+        std::fs::write(worktree.dir.join("rejected.txt"), "discard\n").unwrap();
+        app.finish_turn(
+            chat_id,
+            crate::chat::TurnResult {
+                text: "Cambios preparados".into(),
+                session: None,
+                failed: false,
+                checkpoint: None,
+                usage: crate::chat::Usage::default(),
+            },
+        );
+        app.open_chat = Some(chat_id);
+        app.composer = "/reject".into();
+        app.send_chat();
+        store.schedule_ready_tasks(0).unwrap();
+        store.flush();
+
+        let run = store.load_run(run_id).unwrap();
+        assert_eq!(run.status, crate::persist::RunStatus::Cancelled);
+        assert_eq!(run.tasks[0].id, task_id);
+        assert_eq!(run.tasks[0].status, crate::persist::TaskStatus::Cancelled);
+        assert!(!repo.join("rejected.txt").exists());
+
+        app.close_chat(chat_id);
+        store.flush();
+        drop(app);
+        drop(store);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn failed_validation_is_persisted_and_returned_for_retry_without_promotion() {
+        let (base, repo, store, mut app, run_id, task_id, chat_id) =
+            persistent_task_fixture("task-validation-failure");
+        std::fs::create_dir_all(repo.join(".zk")).unwrap();
+        std::fs::write(
+            repo.join(".zk/validation.json"),
+            r#"{"commands":[["sh","-c","printf diagnostico; exit 7"]]}"#,
+        )
+        .unwrap();
+        let worktree = app.worktree_of(chat_id).unwrap();
+        std::fs::write(worktree.dir.join("unverified.txt"), "do not promote\n").unwrap();
+        app.finish_turn(
+            chat_id,
+            crate::chat::TurnResult {
+                text: "Implementación sin validar".into(),
+                session: None,
+                failed: false,
+                checkpoint: None,
+                usage: crate::chat::Usage::default(),
+            },
+        );
+
+        for _ in 0..200 {
+            app.poll_task_validations();
+            store.flush();
+            if store
+                .load_run(run_id)
+                .is_some_and(|run| run.tasks[0].status == crate::persist::TaskStatus::Failed)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let failed = store.load_run(run_id).unwrap().tasks.remove(0);
+        assert_eq!(failed.id, task_id);
+        assert_eq!(failed.status, crate::persist::TaskStatus::Failed);
+        assert!(failed.error.as_deref().unwrap().contains("diagnostico"));
+        assert!(failed
+            .result
+            .as_deref()
+            .unwrap()
+            .contains("\"exit_code\":7"));
+        assert!(!repo.join("unverified.txt").exists());
+
+        let retry = store.schedule_ready_tasks(1).unwrap().remove(0);
+        assert_eq!(retry.attempts, 2);
+        assert!(retry.result.as_deref().unwrap().contains("diagnostico"));
+
+        app.close_chat(chat_id);
+        store.flush();
+        drop(app);
+        drop(store);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn integration_conflict_keeps_main_repo_changes_untouched() {
+        let (base, repo, store, mut app, run_id, task_id, chat_id) =
+            persistent_task_fixture("task-validation-conflict");
+        std::fs::create_dir_all(repo.join(".zk")).unwrap();
+        std::fs::write(
+            repo.join(".zk/validation.json"),
+            r#"{"commands":[["sh","-c","sleep 0.1; true"]]}"#,
+        )
+        .unwrap();
+        let worktree = app.worktree_of(chat_id).unwrap();
+        std::fs::write(worktree.dir.join("base.txt"), "agent version\n").unwrap();
+        app.finish_turn(
+            chat_id,
+            crate::chat::TurnResult {
+                text: "Cambios listos".into(),
+                session: None,
+                failed: false,
+                checkpoint: None,
+                usage: crate::chat::Usage::default(),
+            },
+        );
+        std::fs::write(repo.join("base.txt"), "human version\n").unwrap();
+
+        for _ in 0..200 {
+            app.poll_task_validations();
+            store.flush();
+            if store
+                .load_run(run_id)
+                .is_some_and(|run| run.tasks[0].status == crate::persist::TaskStatus::Failed)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let failed = store.load_run(run_id).unwrap().tasks.remove(0);
+        assert_eq!(failed.id, task_id);
+        assert_eq!(failed.status, crate::persist::TaskStatus::Failed);
+        assert!(failed.error.as_deref().unwrap().contains("integrar"));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base.txt")).unwrap(),
+            "human version\n"
+        );
+
+        app.close_chat(chat_id);
+        store.flush();
+        drop(app);
+        drop(store);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn planner_response_persists_dependent_tasks_and_completes_atomically() {
+        let dir = tmp("persistent-plan");
+        let store = Store::open_at(&dir.join("zk.db"), &dir).unwrap();
+        let mut app = App::new(dir.clone(), None, Some(store.clone()), false);
+        let agent = PRESETS[0].command;
+        let prompt = "Actualiza los modelos y adapta los handlers";
+        let run_id = store.create_run("Modernizar", prompt);
+        let planner_id = store.create_task(
+            run_id,
+            "Descomponer encargo",
+            &format!("{PLAN_TASK_MARKER}{prompt}"),
+            Some(agent),
+            &[],
+        );
+        assert_eq!(store.schedule_ready_tasks(1).unwrap()[0].id, planner_id);
+        let chat_id = -planner_id;
+        app.chats.push(StoredChat {
+            id: chat_id,
+            agent: agent.into(),
+            title: "Tarea: Descomponer encargo".into(),
+            cli_session: None,
+            draft: String::new(),
+            messages: Vec::new(),
+        });
+        app.task_jobs.insert(chat_id, (run_id, planner_id, true));
+
+        app.finish_turn(
+            chat_id,
+            crate::chat::TurnResult {
+                text: r#"{"tasks":[
+                    {"title":"Modelos","description":"Actualizar los modelos","depends_on":[]},
+                    {"title":"Handlers","description":"Adaptar los handlers","depends_on":[0]}
+                ]}"#
+                .into(),
+                session: None,
+                failed: false,
+                checkpoint: None,
+                usage: crate::chat::Usage::default(),
+            },
+        );
+
+        let run = store.load_run(run_id).unwrap();
+        assert_eq!(run.tasks.len(), 3);
+        let planner = run.tasks.iter().find(|task| task.id == planner_id).unwrap();
+        assert_eq!(planner.status, crate::persist::TaskStatus::Completed);
+        assert!(planner.result.as_deref().unwrap().contains("\"tasks\""));
+        let models = run
+            .tasks
+            .iter()
+            .find(|task| task.title == "Modelos")
+            .unwrap();
+        let handlers = run
+            .tasks
+            .iter()
+            .find(|task| task.title == "Handlers")
+            .unwrap();
+        assert_eq!(models.status, crate::persist::TaskStatus::Pending);
+        assert_eq!(handlers.dependencies, vec![models.id]);
+        assert_eq!(handlers.agent.as_deref(), Some(agent));
+
+        assert!(store
+            .complete_task_plan(
+                run_id,
+                planner_id,
+                "duplicado",
+                agent,
+                vec![crate::persist::TaskPlanItem {
+                    title: "Duplicada".into(),
+                    description: "No se debe insertar".into(),
+                    dependencies: Vec::new(),
+                }],
+            )
+            .is_err());
+        assert_eq!(store.load_run(run_id).unwrap().tasks.len(), 3);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn web_preview_shortcut_prompts_and_rejects_non_web_urls() {
         let dir = tmp("web-preview");
@@ -4386,6 +6333,139 @@ mod tests {
         }
         assert!(app.picker.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_ascii_chat_text_does_not_panic() {
+        let dir = tmp("chat-unicode");
+        let mut app = App::new(dir.clone(), None, None, false);
+        app.chats.push(StoredChat {
+            id: 9,
+            agent: "junie".into(),
+            title: "t".into(),
+            cli_session: None,
+            draft: String::new(),
+            messages: vec![],
+        });
+        app.open_chat = Some(9);
+        app.chat_tab_active = true;
+        app.focus(Panel::Editor);
+
+        app.on_key(key(KeyCode::Char('ñ')));
+
+        assert_eq!(app.composer, "ñ");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_persistent_tasks_start_in_separate_worktrees() {
+        use std::process::Command;
+
+        let base = tmp("parallel-tasks");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success())
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "P"]);
+        git(&["config", "user.email", "p@e.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "inicio"]);
+        std::fs::create_dir_all(repo.join(".zk")).unwrap();
+        std::fs::write(
+            repo.join(".zk/validation.json"),
+            r#"{"commands":[["true"]],"require_approval":false}"#,
+        )
+        .unwrap();
+        let repo = std::fs::canonicalize(&repo).unwrap();
+
+        let store = Store::open_at(&base.join("zk.db"), &repo).unwrap();
+        let mut app = App::new(repo.clone(), None, Some(store.clone()), false);
+        app.data = base.join("datos");
+        let run_id = store.create_run("Independientes", "Dos tareas sin dependencias");
+        let first = store.create_task(run_id, "Primera", "Paso independiente 1", None, &[]);
+        let second = store.create_task(run_id, "Segunda", "Paso independiente 2", None, &[]);
+        store.flush();
+
+        app.schedule_tasks();
+        let started = app.task_jobs.len();
+        let jobs: Vec<_> = app
+            .task_jobs
+            .keys()
+            .filter_map(|chat_id| {
+                app.worktree_of(*chat_id)
+                    .map(|worktree| (*chat_id, worktree))
+            })
+            .collect();
+        let worktrees: Vec<_> = jobs
+            .iter()
+            .map(|(_, worktree)| worktree.dir.clone())
+            .collect();
+        for (index, (chat_id, worktree)) in jobs.iter().enumerate() {
+            let filename = format!("result-{index}.txt");
+            std::fs::write(worktree.dir.join(&filename), "resultado\n").unwrap();
+            app.finish_turn(
+                *chat_id,
+                crate::chat::TurnResult {
+                    text: "Tarea completada".into(),
+                    session: None,
+                    failed: false,
+                    checkpoint: None,
+                    usage: crate::chat::Usage::default(),
+                },
+            );
+        }
+        for _ in 0..200 {
+            app.poll_task_validations();
+            if app.task_validation_jobs.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store.flush();
+        let integrated = jobs.iter().all(|(chat_id, _)| {
+            app.worktree_of(*chat_id)
+                .is_some_and(|worktree| worktree.integrated)
+        });
+        let merged =
+            (0..jobs.len()).all(|index| repo.join(format!("result-{index}.txt")).is_file());
+        let completed = store.load_run(run_id).is_some_and(|run| {
+            run.tasks
+                .iter()
+                .all(|task| task.status == crate::persist::TaskStatus::Completed)
+        });
+        for (chat_id, _) in &jobs {
+            app.close_chat(*chat_id);
+        }
+        store.flush();
+        drop(app);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(
+            started, 2,
+            "ambas tareas listas deben iniciarse en el mismo ciclo"
+        );
+        assert_eq!(worktrees.len(), 2, "cada tarea debe tener un worktree");
+        assert_ne!(worktrees[0], worktrees[1]);
+        assert!(
+            integrated,
+            "el chat debe recordar que ya integró los cambios"
+        );
+        assert!(
+            merged,
+            "los cambios independientes deben llegar al repo principal"
+        );
+        assert!(completed, "el scheduler debe finalizar ambas tareas");
+        assert_ne!(first, second);
     }
 
     #[test]

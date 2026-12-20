@@ -239,6 +239,7 @@ fn blocked_agent() -> (Sender<Wire>, Receiver<Event>) {
             cmd,
             Mode::Junie,
             Path::new("/tmp"),
+            Path::new("/tmp"),
             "hola",
             None,
             vec![],
@@ -460,6 +461,7 @@ fn live_turn() {
         vec![],
         None,
         vec![],
+        None,
         None,
     );
     let t0 = std::time::Instant::now();

@@ -1,6 +1,20 @@
 # zk-terminal
 
-**Un IDE completo dentro de la terminal, con agentes de IA.** Abres un repo y editas al instante, como en VS Code. Trabajas con Junie, Codex, Claude o Gemini desde el mismo lugar, revisas lo que cambiaron antes de aceptarlo y saltas entre repos sin cerrar nada.
+[![Última versión](https://img.shields.io/github/v/release/Zackness/ZK-CLI?label=release)](https://github.com/Zackness/ZK-CLI/releases)
+[![Licencia](https://img.shields.io/badge/licencia-PolyForm%20Noncommercial-blue)](LICENSE)
+
+**zk-terminal es un IDE de terminal y un orquestador de agentes de IA.** Abre un repositorio, edita y ejecuta código, trabaja con varios agentes a la vez y revisa sus cambios antes de incorporarlos. Para encargos grandes, crea tareas coordinadas, las valida y puede repartir trabajo entre equipos conectados por SSH.
+
+| | Qué puedes hacer |
+|---|---|
+| **Desarrollar** | Editar archivos, usar Git, terminal, búsqueda y servidores LSP desde una TUI. |
+| **Colaborar** | Usar Junie, Codex, Claude Code, Gemini CLI o un modelo local; comparar agentes en worktrees separados y aceptar cambios por archivo o bloque. |
+| **Orquestar** | Ejecutar `/run <encargo>` para descomponer trabajo en tareas persistentes, respetar dependencias, validar resultados y pedir aprobación antes de integrarlos. |
+| **Distribuir** | Ejecutar tareas independientes en esta máquina y en workers SSH propios; abrir sesiones PTY remotas, separarse y reconectarse después. |
+
+Los agentes externos y sus cuentas se instalan por separado. zk-terminal coordina sus CLI; no incluye modelos. La ejecución distribuida y las sesiones remotas son funciones propias basadas en SSH, no requieren Herdr.
+
+[Instalar](#instalar) · [Empezar](#usar) · [Funciones](#lo-principal) · [Agentes y orquestación](#agentes-de-ia) · [Workers y sesiones remotas](#workers-ssh-para-ejecuciones-distribuidas)
 
 ```
 ┌ 1 Agentes / repos ─┐┌ 2 Editor · Junie ───────────────────────┐┌ 3 Archivos ─┐
@@ -118,6 +132,72 @@ Los agentes externos muestran sus respuestas, pasos, permisos y preguntas; respo
 
 - **`@archivo`** en el mensaje abre el buscador; el contenido del archivo viaja con el mensaje.
 - **Varios chats responden a la vez**: Junie con el backend y Codex con el frontend, cada uno en su chat (● en la lista).
+- **Ejecuciones persistentes (`/run <encargo>`)**: el encargo se descompone en tareas aisladas con `git worktree`. Para validar antes de promover, configura `.zk/validation.json` con comandos en formato `argv`; los resultados y códigos de salida se guardan con la tarea. Si no hay comandos configurados, la tarea queda esperando aprobación manual con `/approve` o se descarta con `/reject`.
+
+Ejemplo de `.zk/validation.json` (cada comando se ejecuta en el `worktree`; para usar una shell, inclúyela explícitamente en el `argv`):
+
+```json
+{
+  "commands": [["cargo", "test"], ["cargo", "fmt", "--check"]],
+  "require_approval": true,
+  "timeout_seconds": 600
+}
+```
+
+`timeout_seconds` limita por separado cada comando (por defecto, 600 segundos; rango permitido: 1–86 400). Si vence, el proceso se detiene, se registra el diagnóstico y la tarea sigue el flujo de reintento. Solo se promueven automáticamente los cambios si todos los comandos terminan correctamente y `require_approval` es `false`. Si la integración entra en conflicto con cambios del repo principal, la tarea falla y no los sobrescribe.
+
+#### Workers SSH para ejecuciones distribuidas
+
+zk-terminal puede repartir las subtareas independientes de `/run` entre este equipo y otros equipos Linux/macOS accesibles por SSH. Es una implementación propia: usa OpenSSH y Git, no ejecuta Herdr ni depende de su API. La configuración `.zk/workers.json` guarda alias/destinos SSH (no claves ni contraseñas):
+
+```json
+{
+  "workers": [
+    {"name": "build-box", "host": "usuario@192.168.1.40", "slots": 2},
+    {"name": "gpu-box", "host": "gpu-box", "slots": 1}
+  ]
+}
+```
+
+`host` puede ser un alias de `~/.ssh/config`; `slots` limita trabajos simultáneos en ese equipo (1–8, predeterminado 1; máximo 16 workers). El scheduler combina esos espacios con cuatro espacios locales y reparte la carga. Configura SSH por clave o `ssh-agent` para que una conexión no interactiva funcione; cada worker necesita `git`, `tar`, el CLI del agente seleccionado y su propia sesión/autorización. Usa solo equipos de confianza: reciben los archivos versionados o no ignorados del proyecto. La carpeta se copia al worker por SSH para cada intento y al terminar se devuelve un diff binario a su `worktree` local. El directorio `.git` local y archivos ignorados como `.env` no se envían; la copia remota crea una base Git temporal para producir el diff. Las validaciones de `.zk/validation.json` siguen ejecutándose en la máquina local.
+
+Este primer paso distribuye las tareas de `/run`; no replica la TUI ni permite cambiar a una sesión interactiva remota. Los servidores MCP tampoco se envían a workers, por lo que las tareas con MCP se mantienen locales. Si un worker falla, la tarea conserva el flujo persistente de error y reintento.
+
+#### Daemon y reconexión de sesiones remotas
+
+Para mantener un proceso interactivo vivo en otro equipo, instala zk-terminal también allí y configura SSH por clave o `ssh-agent` sin preguntas interactivas. Desde esta máquina puedes crear una sesión PTY remota; el daemon se inicia automáticamente:
+
+```bash
+zk-terminal remote build-box new --cwd /home/usuario/proyecto --title "Claude" -- claude
+zk-terminal remote build-box list
+zk-terminal remote build-box attach ID
+zk-terminal remote build-box recover ID
+```
+
+`new` devuelve el ID de sesión y el comando continúa en el worker aunque cierres la conexión SSH o salgas del cliente. Vuelve con `attach ID`; **Ctrl+]** se separa sin terminar el proceso. `kill ID` termina una sesión, y `zk-terminal remote build-box status` comprueba el daemon. `zk-terminal daemon start|status|stop [--all]` administra los servicios de esta máquina. `stop` reinicia solo el frontal de control y conserva las sesiones PTY; `stop --all` también termina las sesiones y el supervisor.
+
+El frontal y el supervisor PTY usan sockets Unix privados dentro de `$ZK_DATA_DIR` (por defecto `~/.local/share/zk-terminal`), con permisos `0700` en la carpeta y `0600` en los sockets; el acceso entre equipos viaja por SSH autenticado, no por un puerto TCP abierto. El supervisor separado mantiene los PTY abiertos y guarda hasta 192 KiB recientes por sesión, así que las sesiones siguen ejecutándose y pueden volver a adjuntarse después de detener o reiniciar el frontal. Si el propio supervisor o el equipo se apagan, el proceso PTY no puede reanudarse; zk-terminal conserva el registro y el historial, y marca esas sesiones como interrumpidas. `remote HOST recover ID` vuelve a lanzar desde el inicio el mismo comando con sus argumentos originales y crea un ID nuevo; no restaura el estado interno del programa ni sus procesos anteriores. Los registros antiguos que no guardaron argumentos exactos siguen disponibles para consultar, pero no se pueden reiniciar automáticamente. Para terminar todo explícitamente usa `zk-terminal daemon stop --all`; los registros se guardan en `$ZK_DATA_DIR/daemon-sessions` con permisos privados. Esta interfaz de sesiones remotas funciona en Linux/macOS y es independiente de los workers temporales de `/run`; no hace que `/run` reanude un trabajo interrumpido.
+
+En la TUI pulsa **Alt+R** (también disponible desde la paleta **Alt+X**) y escribe uno de estos comandos para abrir una sesión como pestaña del editor:
+
+```text
+build-box list
+build-box attach ID
+build-box recover ID
+build-box new --cwd /home/usuario/proyecto --title "Claude" -- claude
+build-box kill ID
+```
+
+`list` muestra el estado de las sesiones, `attach` reconecta una existente, `recover` reinicia una interrumpida en una pestaña nueva, `new` crea y adjunta una sesión, y `kill` termina el proceso remoto. Dentro de una pestaña remota, las teclas y el pegado se envían al PTY; **Ctrl+W**, **Ctrl+]** o salir de zk-terminal separa el cliente sin matar la sesión. Las pestañas se mantienen mientras la TUI está abierta y se pueden volver a abrir con `attach ID` después de cerrarla.
+
+Para validar la conexión con un segundo equipo real (no un SSH simulado), instala allí `zk-terminal`, configura acceso SSH no interactivo y ejecuta desde este repo:
+
+```bash
+ZK_REAL_SSH_HOST=usuario@equipo cargo test --test ssh_acceptance -- --ignored --nocapture
+```
+
+La prueba crea un directorio con nombre único bajo `/tmp`, arranca un shell de prueba, comprueba entrada/salida por el gateway y que el replay siga disponible tras separar y reconectar; al finalizar termina solo esa sesión y elimina ese directorio. No detiene el daemon remoto ni modifica sesiones existentes. Esta prueba requiere que el host acepte SSH por clave y tenga `zk-terminal` accesible en el `PATH` de una sesión no interactiva.
+
 - **Mismo encargo a varios agentes (Alt+A)**: eliges 2 o 3 agentes y escribes el encargo una vez. Cada uno trabaja en su propia copia del repo (`git worktree`, con tus cambios sin commit incluidos), sin pisarse. Revisas lo que hizo cada uno con Ctrl+D y, en la revisión, **T** trae al repo los cambios del que te convenza. Cerrar su chat borra la copia.
 - **Ctrl+D revisa lo que cambió el agente** en ese turno: diff por archivo, aceptar o rechazar por archivo o por bloque, o deshacer el turno completo. Funciona con cualquier agente y no toca tu `.git`.
 - La conversación se guarda; al volver a abrir el repo sigue ahí.
