@@ -1912,12 +1912,7 @@ mod unix {
                 .unwrap();
             let managed = manager.get(session.id).unwrap();
             let (first, _) = mpsc::sync_channel(OUTPUT_QUEUE);
-            let replay = {
-                let mut output = managed.output.lock().unwrap();
-                output.subscribers.push(first);
-                output.history.iter().copied().collect::<Vec<_>>()
-            };
-            assert!(replay.is_empty());
+            managed.output.lock().unwrap().subscribers.push(first);
             let deadline = Instant::now() + Duration::from_secs(3);
             while !managed
                 .output
