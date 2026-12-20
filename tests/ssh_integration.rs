@@ -304,7 +304,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
             "--",
             "/bin/sh",
             "-c",
-            "stty raw -echo; printf 'restart-history-marker'; exec /bin/cat",
+            "stty raw -echo; printf 'restart-history-marker'; IFS= read -r first; printf 'restart-input-before:%s' \"$first\"; IFS= read -r second; printf 'restart-input-after:%s' \"$second\"; exec /bin/sleep 30",
         ],
         false,
     ));
@@ -359,7 +359,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut before_output = String::new();
-    while Instant::now() < deadline && !before_output.contains("before") {
+    while Instant::now() < deadline && !before_output.contains("restart-input-before:before") {
         line.clear();
         before_reader.read_line(&mut line).unwrap();
         if line.is_empty() {
@@ -377,7 +377,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
         }
     }
     assert!(
-        before_output.contains("before"),
+        before_output.contains("restart-input-before:before"),
         "entrada antes del reinicio: {before_output:?}"
     );
     writeln!(before_stream, "{{\"type\":\"detach\"}}").unwrap();
@@ -444,13 +444,13 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
                 .map(|byte| byte.as_u64().unwrap() as u8)
                 .collect();
             output.push_str(&String::from_utf8_lossy(&bytes));
-            if output.contains("resume") {
+            if output.contains("restart-input-after:resume") {
                 break;
             }
         }
     }
     assert!(
-        output.contains("resume"),
+        output.contains("restart-input-after:resume"),
         "salida recibida: {output:?}; archivo de sesión: {}",
         fs::read_to_string(&archive_file)
             .unwrap_or_else(|error| format!("error leyendo archivo: {error}"))
