@@ -104,9 +104,13 @@ impl Drop for TestEnvironment {
 }
 
 fn successful_output(output: Output) -> String {
+    successful_output_for(output, "comando")
+}
+
+fn successful_output_for(output: Output, operation: &str) -> String {
     assert!(
         output.status.success(),
-        "comando fallido\nstdout: {}\nstderr: {}",
+        "{operation} falló\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -292,8 +296,9 @@ fn remote_cli_recovers_an_interrupted_session_over_ssh() {
 fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     let environment = TestEnvironment::new();
     let cwd = environment.root.to_string_lossy().into_owned();
-    let create = successful_output(environment.run(
-        [
+    let create = successful_output_for(
+        environment.run(
+            [
             "remote",
             "integration-host",
             "new",
@@ -305,9 +310,11 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
             "/bin/sh",
             "-c",
             "stty raw -echo; printf 'restart-history-marker'; IFS= read -r first; printf 'restart-input-before:%s' \"$first\"; IFS= read -r second; printf 'restart-input-after:%s' \"$second\"; exec /bin/sleep 30",
-        ],
-        false,
-    ));
+            ],
+            false,
+        ),
+        "remote new",
+    );
     let session_id = create
         .split_whitespace()
         .find_map(|word| word.parse::<i64>().ok())
@@ -383,10 +390,13 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
     writeln!(before_stream, "{{\"type\":\"detach\"}}").unwrap();
     drop(before_stream);
 
-    successful_output(environment.run(["daemon", "stop"], false));
-    successful_output(environment.run(["daemon", "start"], false));
+    successful_output_for(environment.run(["daemon", "stop"], false), "daemon stop");
+    successful_output_for(environment.run(["daemon", "start"], false), "daemon start");
 
-    let listed = successful_output(environment.run(["remote", "integration-host", "list"], false));
+    let listed = successful_output_for(
+        environment.run(["remote", "integration-host", "list"], false),
+        "remote list",
+    );
     assert!(
         listed.contains(&format!("{session_id} | activa | restart recovery")),
         "{listed}"
