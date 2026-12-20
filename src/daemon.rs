@@ -1824,12 +1824,17 @@ mod unix {
             }
             assert!(archive.get(original_id).unwrap().info.interrupted);
             let output = Arc::clone(&managed.output);
+            let session = Arc::downgrade(&managed);
             manager.kill(recovered.id).unwrap();
             drop(manager);
             drop(managed);
             let deadline = Instant::now() + Duration::from_secs(3);
             while !output.lock().unwrap().reader_done {
                 assert!(Instant::now() < deadline, "lector del PTY no terminó");
+                thread::sleep(Duration::from_millis(10));
+            }
+            while session.upgrade().is_some() {
+                assert!(Instant::now() < deadline, "monitor de sesión no terminó");
                 thread::sleep(Duration::from_millis(10));
             }
             drop(archive);
