@@ -371,6 +371,12 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
             continue;
         }
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if response["type"] == "error" {
+            panic!("el daemon rechazó la entrada tras reiniciar: {response}");
+        }
+        if response["type"] == "exited" {
+            panic!("la sesión terminó antes de responder: {response}");
+        }
         if response["type"] == "output" {
             let bytes: Vec<u8> = response["bytes"]
                 .as_array()
@@ -384,7 +390,12 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
             }
         }
     }
-    assert!(output.contains("restart-input:resume"), "{output}");
+    assert!(
+        output.contains("restart-input:resume"),
+        "salida recibida: {output:?}; archivo de sesión: {}",
+        fs::read_to_string(&archive_file)
+            .unwrap_or_else(|error| format!("error leyendo archivo: {error}"))
+    );
     writeln!(stream, "{{\"type\":\"detach\"}}").unwrap();
     drop(stream);
 
