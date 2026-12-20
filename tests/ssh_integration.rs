@@ -304,7 +304,7 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
             "--",
             "/bin/sh",
             "-c",
-            "stty sane; printf 'restart-history-marker'; IFS= read -r line; printf 'restart-input:%s' \"$line\"; exec /bin/sleep 30",
+            "stty sane; printf 'restart-history-marker'; IFS= read -r first; printf 'restart-input-before:%s' \"$first\"; IFS= read -r second; printf 'restart-input-after:%s' \"$second\"; exec /bin/sleep 30",
         ],
         false,
     ));
@@ -323,6 +323,48 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
         0o600
     );
     std::thread::sleep(Duration::from_millis(150));
+
+    let mut before_stream =
+        UnixStream::connect(environment.data_dir.join("daemon-keeper.sock")).unwrap();
+    before_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut before_reader = BufReader::new(before_stream.try_clone().unwrap());
+    writeln!(before_stream, "{{\"type\":\"attach\",\"id\":{session_id}}}").unwrap();
+    let mut line = String::new();
+    before_reader.read_line(&mut line).unwrap();
+    let attached: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(attached["type"], "attached", "{attached}");
+    writeln!(
+        before_stream,
+        "{{\"type\":\"input\",\"id\":{session_id},\"bytes\":[98,101,102,111,114,101,13]}}"
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut before_output = String::new();
+    while Instant::now() < deadline && !before_output.contains("restart-input-before:before") {
+        line.clear();
+        before_reader.read_line(&mut line).unwrap();
+        if line.is_empty() {
+            continue;
+        }
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if response["type"] == "output" {
+            let bytes: Vec<u8> = response["bytes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|byte| byte.as_u64().unwrap() as u8)
+                .collect();
+            before_output.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(
+        before_output.contains("restart-input-before:before"),
+        "entrada antes del reinicio: {before_output:?}"
+    );
+    writeln!(before_stream, "{{\"type\":\"detach\"}}").unwrap();
+    drop(before_stream);
 
     successful_output(environment.run(["daemon", "stop"], false));
     successful_output(environment.run(["daemon", "start"], false));
@@ -385,13 +427,13 @@ fn daemon_restart_keeps_pty_alive_and_accepts_input() {
                 .map(|byte| byte.as_u64().unwrap() as u8)
                 .collect();
             output.push_str(&String::from_utf8_lossy(&bytes));
-            if output.contains("restart-input:resume") {
+            if output.contains("restart-input-after:resume") {
                 break;
             }
         }
     }
     assert!(
-        output.contains("restart-input:resume"),
+        output.contains("restart-input-after:resume"),
         "salida recibida: {output:?}; archivo de sesión: {}",
         fs::read_to_string(&archive_file)
             .unwrap_or_else(|error| format!("error leyendo archivo: {error}"))
